@@ -2,6 +2,7 @@ package monitor
 
 import (
 	"context"
+	"runtime/debug"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -81,10 +82,16 @@ var (
 
 type hostStateFunc[T any] func(context.Context) (T, error)
 
-func tryHost[T any](ctx context.Context, typ uint8, probe hostStateFunc[T]) T {
-	var value T
+func tryHost[T any](ctx context.Context, typ uint8, probe hostStateFunc[T]) (value T) {
 	hostLock.Lock()
 	defer hostLock.Unlock()
+	defer func() {
+		if r := recover(); r != nil {
+			printf("monitor probe panic, type: %d: %v\n%s", typ, r, debug.Stack())
+			var zero T
+			value = zero
+		}
+	}()
 	if hostDataFetchAttempts[typ] >= maxDeviceDataFetchAttempts {
 		return value
 	}

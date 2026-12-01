@@ -1,3 +1,5 @@
+//go:build !legacywinxp
+
 package load
 
 import (
