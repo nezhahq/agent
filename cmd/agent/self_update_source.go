@@ -16,6 +16,11 @@ import (
 // mirrors for users in mainland China or when explicitly configured.
 var updateRepo string
 
+// noSelfUpdate is set to "true" by the legacy-OS release jobs. Those binaries
+// are built with a patched Go toolchain and must never replace themselves with
+// an official-Go release, which would not start on old Windows versions.
+var noSelfUpdate string
+
 const (
 	upstreamUpdateRepo = "nezhahq/agent"
 	giteeUpdateRepo    = "naibahq/agent"

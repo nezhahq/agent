@@ -553,6 +553,10 @@ func reportGeoIP(parent context.Context, config *model.AgentConfig, options geoI
 
 // doSelfUpdate 执行更新检查 如果更新成功则会结束进程
 func doSelfUpdate(config updateConfigTuple, useLocalVersion bool) (exit bool) {
+	if noSelfUpdate == "true" {
+		printf("self-update is disabled in this build (legacy OS compatibility)")
+		return
+	}
 	v := semver.MustParse("0.1.0")
 	if useLocalVersion {
 		vr, err := semver.Parse(version)
