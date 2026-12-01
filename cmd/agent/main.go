@@ -622,17 +622,8 @@ func doSelfUpdate(config updateConfigTuple, useLocalVersion bool) (exit bool) {
 
 	printf("检查更新: %v", v)
 	var latest *selfupdate.Release
-	source := selectUpdateSource(updateRepo, config, monitor.CachedCountryCode(), func() bool { return rand.Intn(2) == 0 })
+	source := selectUpdateSource(updateRepo, config, monitor.CachedCountryCode())
 	switch source.kind {
-	case updateSourceGitee:
-		updater, erru := selfupdate.NewGiteeUpdater(selfupdate.Config{
-			BinaryName: binaryName,
-		})
-		if erru != nil {
-			printf("更新失败: %v", erru)
-			return
-		}
-		latest, err = updater.UpdateSelf(v, source.repo)
 	case updateSourceAtomGit:
 		updater, erru := selfupdate.NewAtomGitUpdater(selfupdate.Config{
 			BinaryName: binaryName,

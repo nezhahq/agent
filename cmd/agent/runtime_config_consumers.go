@@ -36,7 +36,8 @@ type taskFeatureGates struct {
 
 type updateConfigTuple struct {
 	useAtomGitToUpgrade bool
-	useGiteeToUpgrade   bool
+	// Legacy setting: the Gitee mirror is retired, so it selects AtomGit.
+	useGiteeToUpgrade bool
 }
 
 type startupConfigView struct {

@@ -3,15 +3,11 @@ package main
 import "testing"
 
 func TestSelectUpdateSource(t *testing.T) {
-	always := func() bool { return true }
-	none := func() bool { return false }
-
 	tests := []struct {
 		name        string
 		customRepo  string
 		config      updateConfigTuple
 		countryCode string
-		preferGitee func() bool
 		want        updateSource
 	}{
 		{
@@ -25,9 +21,11 @@ func TestSelectUpdateSource(t *testing.T) {
 			want:        updateSource{kind: updateSourceGitHub, repo: "nezhahq/agent"},
 		},
 		{
-			name:   "not injected: Gitee configured",
+			// The Gitee mirror is retired; agents still configured for it update
+			// from AtomGit instead of silently falling back to GitHub.
+			name:   "not injected: legacy Gitee setting uses AtomGit",
 			config: updateConfigTuple{useGiteeToUpgrade: true},
-			want:   updateSource{kind: updateSourceGitee, repo: "naibahq/agent"},
+			want:   updateSource{kind: updateSourceAtomGit, repo: "naiba/nezha-agent"},
 		},
 		{
 			name:   "not injected: AtomGit configured",
@@ -35,15 +33,8 @@ func TestSelectUpdateSource(t *testing.T) {
 			want:   updateSource{kind: updateSourceAtomGit, repo: "naiba/nezha-agent"},
 		},
 		{
-			name:        "not injected: mainland China picks Gitee",
+			name:        "not injected: mainland China uses AtomGit",
 			countryCode: "cn",
-			preferGitee: always,
-			want:        updateSource{kind: updateSourceGitee, repo: "naibahq/agent"},
-		},
-		{
-			name:        "not injected: mainland China picks AtomGit",
-			countryCode: "cn",
-			preferGitee: none,
 			want:        updateSource{kind: updateSourceAtomGit, repo: "naiba/nezha-agent"},
 		},
 		{
@@ -58,7 +49,7 @@ func TestSelectUpdateSource(t *testing.T) {
 			want:        updateSource{kind: updateSourceGitHub, repo: "example/nezha-agent"},
 		},
 		{
-			name:       "injected: Gitee/AtomGit config is ignored",
+			name:       "injected: mirror config is ignored",
 			customRepo: " example/nezha-agent ",
 			config:     updateConfigTuple{useGiteeToUpgrade: true, useAtomGitToUpgrade: true},
 			want:       updateSource{kind: updateSourceGitHub, repo: "example/nezha-agent"},
@@ -67,14 +58,7 @@ func TestSelectUpdateSource(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			preferGitee := tt.preferGitee
-			if preferGitee == nil {
-				preferGitee = func() bool {
-					t.Fatal("preferGitee must not be called")
-					return false
-				}
-			}
-			if got := selectUpdateSource(tt.customRepo, tt.config, tt.countryCode, preferGitee); got != tt.want {
+			if got := selectUpdateSource(tt.customRepo, tt.config, tt.countryCode); got != tt.want {
 				t.Fatalf("selectUpdateSource() = %+v, want %+v", got, tt.want)
 			}
 		})
@@ -94,7 +78,7 @@ func TestEffectiveUpdateRepo(t *testing.T) {
 	t.Cleanup(func() { updateRepo = original })
 
 	updateRepo = ""
-	if got, want := effectiveUpdateRepo(), "nezhahq/agent (default; Gitee/AtomGit mirrors may be used)"; got != want {
+	if got, want := effectiveUpdateRepo(), "nezhahq/agent (default; AtomGit mirror may be used)"; got != want {
 		t.Fatalf("effectiveUpdateRepo() = %q, want %q", got, want)
 	}
 	updateRepo = " example/nezha-agent "
