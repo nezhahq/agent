@@ -101,10 +101,98 @@ jobs:
           path: |
             ./dist/nezha-agent_${{ matrix.goos }}_${{ matrix.goarch }}.zip
 
+  # 老系统专用产物：使用补丁版 Go 工具链交叉编译，源码与官方产物完全一致。
+  # 官方 Go 1.11 起要求 Win7+，Go 1.21 起要求 Server 2016+，单份官方产物无法覆盖
+  # Server 2003/2008/2012，因此按工具链分档产出独立 zip。
+  build-legacy:
+    name: Build legacy Windows (${{ matrix.label }})
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - label: win2003-386
+            toolchain: go-legacy-winxp
+            toolchain_tag: v1.27.4
+            toolchain_asset: go-legacy-winxp-1.27.4.linux_amd64.tar.gz
+            goarch: "386"
+            min_os: win2003
+          - label: win2003-amd64
+            toolchain: go-legacy-winxp
+            toolchain_tag: v1.27.4
+            toolchain_asset: go-legacy-winxp-1.27.4.linux_amd64.tar.gz
+            goarch: amd64
+            min_os: win2003
+          - label: win2012-amd64
+            toolchain: go-win7
+            toolchain_tag: patched-1.27.4
+            toolchain_asset: go-for-win7-linux-amd64.zip
+            goarch: amd64
+            min_os: win2012
+
+    steps:
+      - uses: actions/checkout@v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Install patched Go toolchain
+        run: |
+          set -euo pipefail
+          root="$RUNNER_TEMP/legacy-go"
+          mkdir -p "$root"
+          if [ "${{ matrix.toolchain }}" = "go-legacy-winxp" ]; then
+            url="https://github.com/Quad4-Software/go-legacy-winxp/releases/download/${{ matrix.toolchain_tag }}/${{ matrix.toolchain_asset }}"
+            curl -fsSL --retry 3 "$url" -o "$root/toolchain.tar.gz"
+            tar -xzf "$root/toolchain.tar.gz" -C "$root"
+          else
+            url="https://github.com/XTLS/go-win7/releases/download/${{ matrix.toolchain_tag }}/${{ matrix.toolchain_asset }}"
+            curl -fsSL --retry 3 "$url" -o "$root/toolchain.zip"
+            unzip -q "$root/toolchain.zip" -d "$root"
+          fi
+          go_bin="$(find "$root" -type f -path '*/bin/go' -perm -u+x | head -n 1)"
+          if [ -z "$go_bin" ]; then
+            echo "patched Go toolchain not found" >&2
+            exit 1
+          fi
+          goroot="$(cd "$(dirname "$go_bin")/.." && pwd)"
+          echo "GOROOT=$goroot" >> "$GITHUB_ENV"
+          echo "$goroot/bin" >> "$GITHUB_PATH"
+
+      - name: Show toolchain version
+        run: go version
+
+      - name: Build
+        env:
+          CGO_ENABLED: "0"
+          GOOS: windows
+          GOARCH: ${{ matrix.goarch }}
+          GOTOOLCHAIN: local
+        run: |
+          set -euo pipefail
+          version="${GITHUB_REF_NAME#v}"
+          if [ "${GITHUB_EVENT_NAME}" != "push" ] || [[ "${GITHUB_REF}" != refs/tags/* ]]; then
+            version="nezha-agent"
+          fi
+          mkdir -p dist
+          build_tags=()
+          if [ "${{ matrix.min_os }}" = "win2003" ]; then
+            build_tags=(-tags legacywinxp)
+          fi
+          go build -trimpath "${build_tags[@]}" \
+            -ldflags "-s -w -X github.com/nezhahq/agent/pkg/monitor.Version=${version} -X main.arch=${GOARCH} -X main.updateRepo=${NZ_AGENT_UPDATE_REPO:-} -X main.noSelfUpdate=true" \
+            -o dist/nezha-agent.exe ./cmd/agent
+          zip -j "dist/nezha-agent_windows_${GOARCH}_${{ matrix.min_os }}.zip" dist/nezha-agent.exe
+
+      - name: Upload artifacts
+        uses: actions/upload-artifact@v7
+        with:
+          name: nezha-agent_windows_${{ matrix.goarch }}_${{ matrix.min_os }}
+          path: ./dist/nezha-agent_windows_${{ matrix.goarch }}_${{ matrix.min_os }}.zip
+
   release:
     runs-on: ubuntu-latest
     if: github.event_name == 'push' && contains(github.ref, 'refs/tags/')
-    needs: build
+    needs: [build, build-legacy]
     name: Release
     permissions:
       contents: write # 创建 Release 并上传产物
