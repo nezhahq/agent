@@ -14,7 +14,7 @@ jobs:
       - name: Generate Contributors Images
         # 第三方 action 固定到提交 SHA：下一步会把 NAIBA_PAT 交给同一作者的 action，
         # 按可变分支引用时，上游仓库被攻陷就等于交出推代码、打 tag 的权限。
-        uses: jaywcjlove/github-action-contributors@86707f6d4c2469ce6b46bc3367253ebd41ee242c # main
+        uses: jaywcjlove/github-action-contributors@7c055b13b82a59453e7419efffc0df86015ae0b9 # main
         id: contributors
         with:
           filter-author: (renovate\[bot\]|renovate-bot|dependabot\[bot\])
