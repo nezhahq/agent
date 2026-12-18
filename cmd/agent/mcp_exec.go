@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -46,6 +45,15 @@ func killAndReapAfterStart(cmd *exec.Cmd, pgid int) {
 }
 
 func handleExecTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
+	handleExecWithContext(context.Background(), gates, task, result)
+}
+func handleExecWithContext(parent context.Context, gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
+	parent, finish, ok := agentProcesses.begin(parent)
+	if !ok {
+		mcpReply(result, model.ExecResult{ExitCode: -1, Error: "task cancelled"})
+		return
+	}
+	defer finish()
 	if gates.disableCommandExecute {
 		mcpReply(result, model.ExecResult{Error: "agent disabled command execution"})
 		return
@@ -67,19 +75,21 @@ func handleExecTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.
 	if timeoutSeconds > mcpExecMaxTimeoutSec {
 		timeoutSeconds = mcpExecMaxTimeoutSec
 	}
-	maxOutputBytes := int(request.MaxOutputBytes)
+	maxOutputBytes := int(min(request.MaxOutputBytes, mcpExecAbsoluteMaxOutput))
 	if maxOutputBytes == 0 {
 		maxOutputBytes = mcpExecDefaultMaxOutput
 	}
-	if maxOutputBytes > mcpExecAbsoluteMaxOutput {
-		maxOutputBytes = mcpExecAbsoluteMaxOutput
-	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), time.Duration(timeoutSeconds)*time.Second)
+	ctx, cancel := context.WithTimeout(parent, time.Duration(timeoutSeconds)*time.Second)
 	defer cancel()
 
 	cmd := processgroup.NewSuspendedExecCommand(request.Cmd, request.Args...)
-	cmd.Dir = request.Cwd
+	cmd.WaitDelay = 500 * time.Millisecond
+	releaseDir, dirErr := prepareExecDirectory(ctx, cmd, request.Cwd)
+	if dirErr != nil {
+		mcpReply(result, model.ExecResult{ExitCode: -1, Error: execErrMsg(dirErr), TimedOut: ctx.Err() == context.DeadlineExceeded})
+		return
+	}
+	defer releaseDir()
 	cmd.Env = mcpExecEnv(request.Env)
 	if request.Stdin != "" {
 		cmd.Stdin = strings.NewReader(request.Stdin)
@@ -87,12 +97,12 @@ func handleExecTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.
 	stdoutBuffer := &truncatingBuffer{max: maxOutputBytes}
 	stderrBuffer := &truncatingBuffer{max: maxOutputBytes}
 
-	stdoutReader, stdoutWriter, pipeErr := os.Pipe()
+	stdoutReader, stdoutWriter, pipeErr := taskOutputPipe()
 	if pipeErr != nil {
 		mcpReply(result, model.ExecResult{Error: execErrMsg(pipeErr)})
 		return
 	}
-	stderrReader, stderrWriter, pipeErr := os.Pipe()
+	stderrReader, stderrWriter, pipeErr := taskOutputPipe()
 	if pipeErr != nil {
 		_ = stdoutReader.Close()
 		_ = stdoutWriter.Close()
@@ -149,26 +159,37 @@ func handleExecTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.
 	copyDone := make(chan struct{}, 2)
 	go func() {
 		execOutputLifecycleHook("stdout-copy-start")
-		_, _ = io.Copy(stdoutBuffer, stdoutReader)
+		if _, err := io.Copy(stdoutBuffer, stdoutReader); err != nil {
+			stdoutBuffer.full = true
+		}
 		execOutputLifecycleHook("stdout-copy-done")
 		copyDone <- struct{}{}
 	}()
 	go func() {
 		execOutputLifecycleHook("stderr-copy-start")
-		_, _ = io.Copy(stderrBuffer, stderrReader)
+		if _, err := io.Copy(stderrBuffer, stderrReader); err != nil {
+			stderrBuffer.full = true
+		}
 		execOutputLifecycleHook("stderr-copy-done")
 		copyDone <- struct{}{}
 	}()
 
-	waitErrCh := make(chan error, 1)
-	go func() { waitErrCh <- cmd.Wait() }()
+	// Signal the group before reaping, even when a descendant retains a pipe.
+	waitErrCh := waitTaskProcess(ctx, cmd, func() {
+		if ctx.Err() != nil {
+			execTimeoutCleanupHook("dispose")
+		}
+		processExitGroup.ReapDescendants()
+		if ctx.Err() != nil {
+			execTimeoutCleanupHook("wait")
+		}
+	})
 
 	var runErr error
 	completedCopies := 0
 	select {
 	case runErr = <-waitErrCh:
 		execOutputLifecycleHook("process-waited")
-		processExitGroup.ReapDescendants()
 		// A successful Wait reaps the process but does not mean concurrent pipe
 		// readers have consumed every byte already buffered by the kernel.
 		execOutputLifecycleHook("success-drain-start")
@@ -189,10 +210,7 @@ func handleExecTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.
 			}
 		}
 	case <-ctx.Done():
-		execTimeoutCleanupHook("dispose")
-		_ = processExitGroup.Dispose()
 		closeReaders()
-		execTimeoutCleanupHook("wait")
 		select {
 		case runErr = <-waitErrCh:
 		case <-time.After(execPostKillWaitGrace):

@@ -69,6 +69,6 @@ func getDiskTotal(config *model.AgentConfig) uint64 {
 		allowlist = config.HardDrivePartitionAllowlist
 	}
 	ctx := context.WithValue(context.Background(), disk.DiskKey, allowlist)
-	total, _ := diskHostProbe(ctx)
+	total, _ := boundedProbe(ctx, &diskHostBusy, 2*time.Second, diskHostProbe)
 	return total
 }

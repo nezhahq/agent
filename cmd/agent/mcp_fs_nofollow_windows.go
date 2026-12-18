@@ -22,7 +22,8 @@ func openRegularNoFollow(path string) (*os.File, error) {
 	handle, err := windows.CreateFile(
 		p,
 		windows.GENERIC_READ,
-		windows.FILE_SHARE_READ,
+		// A slow download must not prevent writes or atomic replacements.
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE,
 		nil,
 		windows.OPEN_EXISTING,
 		windows.FILE_FLAG_OPEN_REPARSE_POINT|windows.FILE_FLAG_BACKUP_SEMANTICS,

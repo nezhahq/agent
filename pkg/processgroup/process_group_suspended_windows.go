@@ -4,6 +4,8 @@ package processgroup
 
 import (
 	"os/exec"
+	"path/filepath"
+	"strings"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -16,6 +18,12 @@ import (
 // TerminateJobObject on timeout. Call ResumeMainThread after AddProcess.
 func NewSuspendedExecCommand(name string, args ...string) *exec.Cmd {
 	cmd := exec.Command(name, args...)
+	// Batch files are implicitly interpreted by cmd.exe and cannot preserve
+	// the literal argv contract. Shell tasks must explicitly select a shell.
+	switch strings.ToLower(filepath.Ext(strings.TrimRight(cmd.Path, " ."))) {
+	case ".cmd", ".bat":
+		cmd.Err = exec.ErrNotFound
+	}
 	cmd.SysProcAttr = &windows.SysProcAttr{
 		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_SUSPENDED,
 	}

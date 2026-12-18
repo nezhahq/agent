@@ -1,31 +1,42 @@
 package main
 
 import (
+	"errors"
 	"os"
 	"strconv"
+
+	"github.com/nezhahq/agent/pkg/hostfs"
 )
 
-// resolveReplacementMode 决定 fs.write / fs.transfer 上传落盘时的权限位。
-//
-// 两条路径都是“写临时文件再 rename 覆盖”，临时文件的权限就是最终权限。
-// 调用方没有显式给 mode 时必须沿用被替换文件的权限：固定用 0644 会把
-// 0600 的私钥、带口令的配置在一次普通编辑后变成全员可读。
-//
-// 返回的 replaced 非 nil 表示目标原本是一个普通文件，供 keepReplacedFileOwner
-// 继续沿用属主。
-func resolveReplacementMode(target, requestedMode string) (mode os.FileMode, replaced os.FileInfo, err error) {
-	if info, statErr := os.Lstat(target); statErr == nil && info.Mode().IsRegular() {
-		replaced = info
+// Resolve permissions on the anchored entry, not on a potentially stale path.
+// A missing file defaults to 0644; a failed stat must never have that effect.
+func resolveReplacementMode(anchor *hostfs.Anchor, requestedMode string) (os.FileMode, os.FileInfo, error) {
+	info, err := anchor.Root().Lstat(anchor.FinalName())
+	mode := os.FileMode(0o644)
+	switch {
+	case errors.Is(err, os.ErrNotExist):
+		info = nil
+	case err != nil:
+		return 0, nil, err
+	case !info.Mode().IsRegular():
+		return 0, nil, errNotARegularFile
+	default:
+		if err := checkReplacementOwner(anchor, info); err != nil {
+			return 0, nil, err
+		}
+		// Never propagate privilege bits to newly supplied content. Require an
+		// explicit ordinary mode instead of silently changing a privileged file.
+		if requestedMode == "" && info.Mode()&(os.ModeSetuid|os.ModeSetgid) != 0 {
+			return 0, nil, errInvalidWriteMode
+		}
+		mode = info.Mode().Perm()
 	}
 	if requestedMode != "" {
-		parsed, parseErr := strconv.ParseUint(requestedMode, 8, 32)
-		if parseErr != nil {
-			return 0, nil, parseErr
+		parsed, err := strconv.ParseUint(requestedMode, 8, 32)
+		if err != nil || parsed > 0777 {
+			return 0, nil, errInvalidWriteMode
 		}
-		return os.FileMode(parsed) & os.ModePerm, replaced, nil
+		mode = os.FileMode(parsed).Perm()
 	}
-	if replaced != nil {
-		return replaced.Mode().Perm(), replaced, nil
-	}
-	return 0o644, nil, nil
+	return mode, info, nil
 }

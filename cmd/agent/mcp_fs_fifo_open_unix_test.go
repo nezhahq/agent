@@ -9,6 +9,8 @@ import (
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/nezhahq/agent/pkg/hostfs"
 )
 
 // Opening a FIFO nobody writes to blocks. The if_match check of an upload did
@@ -19,9 +21,14 @@ func TestSha256OfFile_FIFOWithoutWriterIsRefusedInsteadOfBlocking(t *testing.T) 
 	if err := syscall.Mkfifo(fifo, 0o600); err != nil {
 		t.Fatalf("create FIFO: %v", err)
 	}
+	anchor, err := hostfs.New(fifo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer anchor.Close()
 	finished := make(chan error, 1)
 	go func() {
-		_, err := sha256OfFile(fifo)
+		_, err := sha256OfFile(anchor)
 		finished <- err
 	}()
 
@@ -45,7 +52,12 @@ func TestOpenRegularNoFollow_RegularFileReadsNormally(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	digest, err := sha256OfFile(path)
+	anchor, err := hostfs.New(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer anchor.Close()
+	digest, err := sha256OfFile(anchor)
 
 	const sha256OfContent = "ed7002b439e9ac845f22357d822bac1444730fbdb6016d3ec9432297b9ec9f73"
 	if err != nil || digest != sha256OfContent {

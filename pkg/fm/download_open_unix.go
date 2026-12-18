@@ -10,7 +10,12 @@ import (
 )
 
 func openDownloadFile(path string) (downloadFile, error) {
-	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC, 0)
+	// Avoid touching devices on the common path. Still classify the actual
+	// descriptor, and forbid acquiring a controlling terminal during open.
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
+		return nil, &UnsupportedDownloadFileError{Path: path, Mode: info.Mode()}
+	}
+	fd, err := unix.Open(path, unix.O_RDONLY|unix.O_NONBLOCK|unix.O_CLOEXEC|unix.O_NOCTTY, 0)
 	if err != nil {
 		return nil, fmt.Errorf("open download file: %w", err)
 	}
@@ -25,7 +30,10 @@ func openDownloadFile(path string) (downloadFile, error) {
 	if err := unix.Fstat(fd, &stat); err != nil {
 		return nil, fmt.Errorf("classify download file: %w", err)
 	}
-	if stat.Mode&unix.S_IFMT == unix.S_IFREG {
+	if stat.Mode&unix.S_IFMT != unix.S_IFREG {
+		return nil, fmt.Errorf("not a regular file: %s", path)
+	}
+	{
 		flags, err := unix.FcntlInt(uintptr(fd), unix.F_GETFL, 0)
 		if err != nil {
 			return nil, fmt.Errorf("read download file flags: %w", err)
@@ -41,4 +49,16 @@ func openDownloadFile(path string) (downloadFile, error) {
 	}
 	closeFD = false
 	return file, nil
+}
+
+func openUploadFile(path string) (*os.File, error) {
+	// Do not truncate until the descriptor itself has been validated.
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %s", path)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY|unix.O_NONBLOCK|unix.O_NOCTTY, 0666)
+	if err != nil {
+		return nil, err
+	}
+	return prepareUploadFile(f)
 }

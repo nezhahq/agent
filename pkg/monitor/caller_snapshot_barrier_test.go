@@ -133,7 +133,7 @@ func installMonitorSnapshotProbeBarrier(t *testing.T, snapshotA *model.AgentConf
 		return []model.SensorTemperature{{Name: "temperature-a", Temperature: 42}}, nil
 	}
 	temperatureUpdated = func() { observation.temperatureDone <- struct{}{} }
-	fetchIPProbe = func(servers []string, isV6 bool) string {
+	fetchIPProbe = func(_ context.Context, servers []string, isV6 bool) string {
 		observation.recordEndpoints(servers)
 		if isV6 {
 			return "2001:db8::9"

@@ -90,10 +90,10 @@ func TestApplyPendingReloadCharacterizationKeepsGenerationAfterFailedSave(t *tes
 		t.Fatal("failed save must keep published generation A")
 	}
 	reloadMu.Lock()
-	stillPending := reloadTimer == active
+	stillPending := reloadTimer != nil || reloadIsTransfer
 	reloadMu.Unlock()
-	if !stillPending {
-		t.Fatal("failed save must keep the active timer available for supersede")
+	if stillPending {
+		t.Fatal("failed save must leave generation A available for reports and future edits")
 	}
 }
 

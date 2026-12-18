@@ -62,10 +62,10 @@ func TestApplyPendingReloadKeepsLiveConfigWhenSaveFails(t *testing.T) {
 		t.Fatal("failed Save must leave the published runtime generation unchanged")
 	}
 	reloadMu.Lock()
-	stillPending := reloadTimer == active
+	stillPending := reloadTimer != nil || reloadIsTransfer
 	reloadMu.Unlock()
-	if !stillPending {
-		t.Fatal("failed Save must leave the active reload pending for a later supersede")
+	if stillPending {
+		t.Fatal("failed Save must release the expired reload timer and allow a retry")
 	}
 	persisted, err := os.ReadFile(livePath)
 	if err != nil {

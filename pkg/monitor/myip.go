@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"io"
 	"net"
 	"net/http"
@@ -25,16 +26,17 @@ var (
 	}
 	httpClientV4 = util.NewSingleStackHTTPClient(time.Second*20, time.Second*5, time.Second*10, false)
 	httpClientV6 = util.NewSingleStackHTTPClient(time.Second*20, time.Second*5, time.Second*10, true)
-	fetchIPProbe = fetchIP
+	fetchIPProbe = fetchIPWithContext
 
-	retryTimes      int
-	failedStartedAt time.Time
-	latestRetryAt   time.Time
-	geoQueryIP      string
-	countryCode     string
-	geoIPChanged    = true
-	geoIPFetchLock  sync.Mutex
-	geoIPLock       sync.RWMutex
+	retryTimes         int
+	failedStartedAt    time.Time
+	latestRetryAt      time.Time
+	geoQueryIP         string
+	lastIPv4, lastIPv6 string
+	countryCode        string
+	geoIPChanged       = true
+	geoIPFetchLock     sync.Mutex
+	geoIPLock          sync.RWMutex
 )
 
 // UpdateIP 按设置时间间隔更新IP地址的缓存
@@ -43,9 +45,12 @@ func FetchIP(config *model.AgentConfig, useIPv6CountryCode bool) *pb.GeoIP {
 	geoIPFetchLock.Lock()
 	defer geoIPFetchLock.Unlock()
 
-	geoIPLock.RLock()
+	geoIPLock.Lock()
 	if retryTimes > 2 && time.Now().Before(latestRetryAt.Add(latestRetryAt.Sub(failedStartedAt)*time.Duration(2))) {
-		geoIPLock.RUnlock()
+		// The dashboard substitutes its connection address for an empty pair.
+		// Recovery must resend even the exact pair seen before that fallback.
+		lastIPv4, lastIPv6 = "", ""
+		geoIPLock.Unlock()
 		logger.Println("IP地址获取失败次数过多，fallback到agent连接IP")
 		return &pb.GeoIP{
 			Use6: false,
@@ -55,27 +60,37 @@ func FetchIP(config *model.AgentConfig, useIPv6CountryCode bool) *pb.GeoIP {
 			},
 		}
 	}
-	geoIPLock.RUnlock()
+	geoIPLock.Unlock()
 
-	wg := new(sync.WaitGroup)
-	wg.Add(2)
 	var ipv4, ipv6 string
 	endpoints := cfList
 	if config != nil && len(config.CustomIPApi) > 0 {
 		endpoints = config.CustomIPApi
 	}
-	go func() {
-		defer wg.Done()
-		ipv4 = fetchIPProbe(endpoints, false)
-	}()
-	go func() {
-		defer wg.Done()
-		ipv6 = fetchIPProbe(endpoints, true)
-	}()
-	wg.Wait()
+	probe := fetchIPProbe
+	// The report deadline must also stop each HTTP lookup, not just abandon
+	// its result and leave the only worker busy until every endpoint expires.
+	pair, err := boundedProbe(context.Background(), &ipBusy, 8*time.Second, func(ctx context.Context) ([2]string, error) {
+		var result [2]string
+		var wg sync.WaitGroup
+		wg.Go(func() { result[0] = probe(ctx, endpoints, false) })
+		wg.Go(func() { result[1] = probe(ctx, endpoints, true) })
+		wg.Wait()
+		return result, nil
+	})
+	if err == errProbeBusy {
+		return nil
+	}
+	ipv4, ipv6 = pair[0], pair[1]
 
 	geoIPLock.Lock()
 	defer geoIPLock.Unlock()
+	// The country-code address is not the entire reported address pair.
+	// Never reuse an old successful lookup to acknowledge an empty result.
+	if ipv4 != "" || ipv6 != "" {
+		geoIPChanged = geoIPChanged || ipv4 != lastIPv4 || ipv6 != lastIPv6
+		lastIPv4, lastIPv6 = ipv4, ipv6
+	}
 	if ipv6 != "" && (useIPv6CountryCode || ipv4 == "") {
 		geoIPChanged = geoQueryIP != ipv6 || geoIPChanged
 		geoQueryIP = ipv6
@@ -84,7 +99,7 @@ func FetchIP(config *model.AgentConfig, useIPv6CountryCode bool) *pb.GeoIP {
 		geoQueryIP = ipv4
 	}
 
-	if geoQueryIP != "" {
+	if ipv4 != "" || ipv6 != "" {
 		retryTimes = 0
 		return &pb.GeoIP{
 			Use6: useIPv6CountryCode,
@@ -126,27 +141,37 @@ func CachedCountryCode() string {
 }
 
 func fetchIP(servers []string, isV6 bool) string {
+	return fetchIPWithContext(context.Background(), servers, isV6)
+}
+
+func fetchIPWithContext(ctx context.Context, servers []string, isV6 bool) string {
 	var ip string
-	var resp *http.Response
-	var err error
+	client := httpClientV4
+	if isV6 {
+		client = httpClientV6
+	}
 
 	// 双栈支持参差不齐，不能随机请求，有些 IPv6 取不到 IP
 	for _, server := range servers {
-		if isV6 {
-			resp, err = httpGetWithUA(httpClientV6, server)
-		} else {
-			resp, err = httpGetWithUA(httpClientV4, server)
+		if ctx.Err() != nil {
+			return ""
 		}
+		resp, err := httpGetWithContext(ctx, client, server)
 		// 遇到单栈机器提前退出
 		if err != nil && strings.Contains(err.Error(), "no route to host") {
 			return ip
 		}
 		if err == nil {
+			// Do not consume upgraded sockets or treat an error page as an IP.
+			if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+				_ = resp.Body.Close()
+				continue
+			}
 			// 读失败也必须关闭 body，否则连接不会归还连接池；同时限制读取量，
 			// 这些第三方端点返回的只是一个 IP 或几行 trace 文本。
-			body, err := io.ReadAll(io.LimitReader(resp.Body, geoIPResponseBodyLimit))
+			body, err := io.ReadAll(io.LimitReader(resp.Body, geoIPResponseBodyLimit+1))
 			resp.Body.Close()
-			if err != nil {
+			if err != nil || len(body) > geoIPResponseBodyLimit {
 				continue
 			}
 
@@ -181,7 +206,11 @@ func fetchIP(servers []string, isV6 bool) string {
 }
 
 func httpGetWithUA(client *http.Client, url string) (*http.Response, error) {
-	req, err := http.NewRequest("GET", url, nil)
+	return httpGetWithContext(context.Background(), client, url)
+}
+
+func httpGetWithContext(ctx context.Context, client *http.Client, url string) (*http.Response, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
 		return nil, err
 	}

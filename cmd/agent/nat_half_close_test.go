@@ -37,8 +37,18 @@ func TestNATWire_PayloadAndEOFSendTailThenLegacyError(t *testing.T) {
 	testNATReadResultFrames(t, []byte{0x00, 0xff, 't'}, io.EOF)
 }
 
-func TestNATWire_PayloadAndReadErrorSendTailThenLegacyError(t *testing.T) {
-	testNATReadResultFrames(t, []byte("tail"), errors.New("sentinel read failure"))
+func TestNATWire_BackendFailureDoesNotSendPrivateErrorOrCleanEOF(t *testing.T) {
+	local, peer := net.Pipe()
+	defer peer.Close()
+	conn := newNATObservedConn(&natScriptedReadConn{Conn: local, payload: []byte("tail"), err: errors.New("private backend address")})
+	stream := &natTestStream{}
+	stream.recvHook = func() (*pb.IOStreamData, error) { <-stream.ctx.Done(); return nil, context.Cause(stream.ctx) }
+	done := runNATHandlerForTest(t, natTestRun{parent: context.Background(), stream: stream, dial: func(context.Context, string, string) (net.Conn, error) { return conn, nil }, keepaliveInterval: time.Hour})
+	awaitStreamSignal(t, done, "backend failure")
+	frames, _, closes, _ := stream.observation()
+	if len(frames) != 2 || string(frames[1]) != "tail" || closes != 1 || conn.closes() != 1 {
+		t.Fatalf("unexpected failure frames=%q closes=%d", frames, closes)
+	}
 }
 
 func TestNATWire_ZeroAndEOFDoesNotSendEmptyPayload(t *testing.T) {

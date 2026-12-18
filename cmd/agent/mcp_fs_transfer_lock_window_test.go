@@ -1,12 +1,14 @@
 package main
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
 	"github.com/nezhahq/agent/model"
+	"github.com/nezhahq/agent/pkg/hostfs"
 	pb "github.com/nezhahq/agent/proto"
 	"google.golang.org/grpc/metadata"
 )
@@ -22,6 +24,7 @@ type blockingRecvStream struct {
 	served  bool
 }
 
+func (s *blockingRecvStream) Context() context.Context    { return context.Background() }
 func (s *blockingRecvStream) Send(*pb.IOStreamData) error { return nil }
 func (s *blockingRecvStream) CloseSend() error            { return nil }
 func (s *blockingRecvStream) Header() (metadata.MD, error) {
@@ -48,6 +51,16 @@ func (s *blockingRecvStream) Recv() (*pb.IOStreamData, error) {
 func TestFsTransferUpload_DoesNotHoldStripeLockDuringRecv(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(dir, "out.bin")
+	// Production writers lock the retained directory identity, not the path string.
+	anchor, err := hostfs.New(target)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer anchor.Close()
+	key, err := mcpEntryLockKey(anchor)
+	if err != nil {
+		t.Fatal(err)
+	}
 
 	stream := &blockingRecvStream{
 		release: make(chan struct{}),
@@ -76,7 +89,7 @@ func TestFsTransferUpload_DoesNotHoldStripeLockDuringRecv(t *testing.T) {
 	// The stripe lock for this path must be acquirable right now.
 	got := make(chan struct{})
 	go func() {
-		unlock := fsPathMu.lock(target)
+		unlock := fsPathMu.lock(key)
 		unlock()
 		close(got)
 	}()

@@ -5,6 +5,8 @@ package pty
 import (
 	"os"
 	"syscall"
+
+	"golang.org/x/sys/unix"
 )
 
 // interruptibleTransferFile 返回一个读写 PTY 主端用的句柄，关闭它能打断正在阻塞的读写。
@@ -16,11 +18,12 @@ import (
 // 这里复制一个描述符并设成非阻塞，交给运行时的轮询器，Close 就能让阻塞的读写立刻返回。
 // 只在 Linux 上这样做：其他系统的 PTY 设备不一定能注册进轮询器。
 func interruptibleTransferFile(tty *os.File) *os.File {
-	duplicate, err := syscall.Dup(int(tty.Fd()))
+	// Set CLOEXEC as part of duplication; a concurrent command can fork
+	// between Dup and CloseOnExec and inherit the terminal otherwise.
+	duplicate, err := unix.FcntlInt(tty.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		return tty
 	}
-	syscall.CloseOnExec(duplicate)
 	if err := syscall.SetNonblock(duplicate, true); err != nil {
 		_ = syscall.Close(duplicate)
 		return tty

@@ -1,7 +1,6 @@
 package main
 
 import (
-	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -29,11 +28,11 @@ import (
 	"github.com/shirou/gopsutil/v4/host"
 	"github.com/urfave/cli/v2"
 	"google.golang.org/grpc"
+	"google.golang.org/grpc/grpclog"
 	"google.golang.org/grpc/resolver"
 
 	"github.com/nezhahq/agent/cmd/agent/commands"
 	"github.com/nezhahq/agent/model"
-	"github.com/nezhahq/agent/pkg/fsnotifyx"
 	"github.com/nezhahq/agent/pkg/logger"
 	"github.com/nezhahq/agent/pkg/monitor"
 	"github.com/nezhahq/agent/pkg/processgroup"
@@ -50,6 +49,7 @@ var (
 	client                pb.NezhaServiceClient
 	initialized           bool
 	agentConfig           model.AgentConfig
+	geoReportMu           sync.Mutex
 	prevDashboardBootTime uint64 // 面板上次启动时间
 	geoipReported         bool   // 在面板重启后是否上报成功过 GeoIP
 	lastReportHostInfo    time.Time
@@ -64,9 +64,12 @@ var (
 	// the operator cancels a server transfer); we Stop() the previous timer
 	// and replace it so the most recent config wins instead of the agent
 	// committing a swap the dashboard already rolled back.
-	reloadMu         sync.Mutex
-	reloadTimer      *time.Timer
-	reloadIsTransfer bool
+	reloadMu            sync.Mutex
+	reloadTimer         *time.Timer
+	reloadIsTransfer    bool
+	pendingEdit         *model.AgentConfig
+	pendingOrdinaryEdit *model.AgentConfig
+	pendingEditTimer    *time.Timer
 
 	dnsResolver = &net.Resolver{PreferGo: true}
 	httpClient  = &http.Client{
@@ -77,6 +80,7 @@ var (
 	}
 
 	reloadSigChan = make(chan struct{}, 1)
+	activeSession atomic.Pointer[connectionSession]
 )
 
 var (
@@ -114,9 +118,13 @@ func setEnv() {
 	}
 	headers := util.BrowserHeaders()
 	http.DefaultClient.Timeout = time.Second * 30
+	plain := http.DefaultTransport.(*http.Transport).Clone()
+	plain.DisableCompression = true
+	plain.MaxResponseHeaderBytes = 256 << 10
+	plain.IdleConnTimeout = 15 * time.Second
 	httpClient.Transport = utlsx.NewUTLSHTTPRoundTripperWithProxy(
 		utls.HelloChrome_Auto, new(utls.Config),
-		http.DefaultTransport, nil, headers,
+		plain, nil, headers,
 	)
 }
 
@@ -165,6 +173,8 @@ func preRun(configPath string) error {
 }
 
 func main() {
+	transportLog := &grpcLogBudget{out: os.Stderr}
+	grpclog.SetLoggerV2(grpclog.NewLoggerV2(io.Discard, transportLog, transportLog))
 	app := &cli.App{
 		Usage:   "哪吒监控 Agent",
 		Version: version,
@@ -242,9 +252,9 @@ func main() {
 func run() {
 	startupConfig := startupConfigViewFrom(loadRuntimeConfig())
 	// 定时检查更新
-	if _, err := semver.Parse(version); err == nil && !startupConfig.disableAutoUpdate {
-		if doSelfUpdate(updateConfigTupleFrom(loadRuntimeConfig()), true) {
-			os.Exit(1)
+	if _, err := semver.Parse(version); err == nil {
+		if checkScheduledSelfUpdate(doSelfUpdate) {
+			exitAfterUpdate()
 		}
 		go func() {
 			var interval time.Duration
@@ -254,8 +264,8 @@ func run() {
 				interval = time.Duration(rand.Intn(maxUpdateInterval-minUpdateInterval)+minUpdateInterval) * time.Minute
 			}
 			for range time.Tick(interval) {
-				if doSelfUpdate(updateConfigTupleFrom(loadRuntimeConfig()), true) {
-					os.Exit(1)
+				if checkScheduledSelfUpdate(doSelfUpdate) {
+					exitAfterUpdate()
 				}
 			}
 		}()
@@ -284,8 +294,24 @@ func run() {
 		}
 		client = pb.NewNezhaServiceClient(conn)
 		printf("Connection to %s established", connectionConfig.Server)
-		session := newConnectionSession(context.Background())
+		session := newConnectionSession(context.WithValue(context.Background(), sessionClientKey{}, client))
+		// A reload may have committed while constructing this connection. Register
+		// under the same lock as publication, before the first authenticated call.
+		reloadMu.Lock()
+		if connectionConfig.snapshot != loadRuntimeConfig() {
+			reloadMu.Unlock()
+			session.cancelStream(context.Canceled)
+			conn.Close()
+			continue
+		}
+		select {
+		case <-reloadSigChan:
+		default:
+		}
+		activeSession.Store(session)
+		reloadMu.Unlock()
 		reconnectSession := func(cause error) {
+			activeSession.CompareAndSwap(session, nil)
 			graceContext, cancelGrace := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancelGrace()
 			reconnectAfterSessionExit(session, sessionShutdown{graceContext: graceContext, cause: cause}, retry)
@@ -305,12 +331,16 @@ func run() {
 		}
 		cancel()
 
+		geoReportMu.Lock()
 		geoipReported = geoipReported && prevDashboardBootTime > 0 && dashboardBootTimeReceipt.GetData() == prevDashboardBootTime
 		prevDashboardBootTime = dashboardBootTimeReceipt.GetData()
+		geoReportMu.Unlock()
 		initialized = true
 
 		// 执行 Task
+		stopOpen := time.AfterFunc(15*time.Second, func() { session.cancelRequestTask(context.DeadlineExceeded) })
 		tasks, err := client.RequestTask(session.requestTaskContext)
+		stopOpen.Stop()
 		if err != nil {
 			printf("请求任务失败: %v", err)
 			reconnectSession(err)
@@ -330,6 +360,7 @@ func run() {
 		shutdownCause := error(context.Canceled)
 		select {
 		case <-reloadSigChan:
+			session.signalExit(context.Canceled)
 			println("Reloading...")
 		case <-session.streamContext.Done():
 			println("Worker exit...")
@@ -348,6 +379,10 @@ func openReportState(
 	reportClient pb.NezhaServiceClient,
 ) (*reportStateSession, error) {
 	reportSession := session.newReportStateSession()
+	// Stream admission can block behind the peer's SETTINGS limit. Limit
+	// construction only; the live reporting stream has no fixed lifetime.
+	stop := time.AfterFunc(15*time.Second, func() { reportSession.cancelStream(context.DeadlineExceeded) })
+	defer stop.Stop()
 	stream, err := reportClient.ReportSystemState(reportSession.streamContext)
 	if err != nil {
 		reportSession.cancelStream(err)
@@ -380,8 +415,9 @@ func runService(action string, path string) {
 	}
 
 	prg := &commands.Program{
-		Exit: make(chan struct{}),
-		Run:  run,
+		Exit:       make(chan struct{}),
+		Run:        run,
+		BeforeStop: agentProcesses.stop,
 	}
 	s, err := service.New(prg, svcConfig)
 	if err != nil {
@@ -477,13 +513,20 @@ func reportState(statClient reportStateClient, schedule reportSchedule, config r
 		}
 	}
 	// 更新IP信息
-	if time.Since(schedule.ip) > time.Second*time.Duration(config.ipReportPeriod) || !geoipReported {
+	geoReportMu.Lock()
+	forceGeoIP := !geoipReported
+	geoReportMu.Unlock()
+	if time.Since(schedule.ip) > time.Second*time.Duration(config.ipReportPeriod) || forceGeoIP {
 		if reportGeoIP(statClient.Context(), config.snapshot, geoIPReportOptions{
 			useIPv6CountryCode: config.useIPv6CountryCode,
-			forceUpdate:        !geoipReported,
+			forceUpdate:        forceGeoIP,
 		}) {
 			schedule.ip = time.Now()
-			geoipReported = true
+			// The previous dashboard may acknowledge an in-flight report after
+			// credentials have changed. Never carry that success into a new session.
+			geoReportMu.Lock()
+			geoipReported = loadRuntimeConfig() == config.snapshot
+			geoReportMu.Unlock()
 		}
 	}
 	return schedule, nil
@@ -506,7 +549,9 @@ func reportHost(parent context.Context, config *model.AgentConfig) bool {
 			printf("ReportSystemInfo2 error: %v", err)
 			return false
 		}
+		geoReportMu.Lock()
 		geoipReported = geoipReported && prevDashboardBootTime > 0 && receipt.GetData() == prevDashboardBootTime
+		geoReportMu.Unlock()
 	}
 	return true
 }
@@ -544,8 +589,14 @@ func reportGeoIP(parent context.Context, config *model.AgentConfig, options geoI
 		return false
 	}
 
+	// Do not let a delayed acknowledgement from the previous dashboard
+	// clear the change flag or replace the current country and boot time.
+	geoReportMu.Lock()
+	defer geoReportMu.Unlock()
+	if loadRuntimeConfig() != config {
+		return false
+	}
 	prevDashboardBootTime = geoip.GetDashboardBootTime()
-
 	reportMonitorDependencies.markGeoIPReported(geoip.GetCountryCode())
 
 	return true
@@ -553,14 +604,20 @@ func reportGeoIP(parent context.Context, config *model.AgentConfig, options geoI
 
 // doSelfUpdate 执行更新检查 如果更新成功则会结束进程
 func doSelfUpdate(config updateConfigTuple, useLocalVersion bool) (exit bool) {
-	v := semver.MustParse("0.1.0")
+	if !updateInProgress.CompareAndSwap(false, true) {
+		return false
+	}
+	defer updateInProgress.Store(false)
+	v, err := semver.Parse(version)
+	if err != nil {
+		printf("failed to parse current version string: %v", err)
+		return false
+	}
 	if useLocalVersion {
-		vr, err := semver.Parse(version)
-		if err != nil {
-			printf("failed to parse current version string: %v", err)
-			return
-		}
-		cmd := exec.Command(executablePath, "-v")
+		vr := v
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		cmd := exec.CommandContext(ctx, executablePath, "-v")
 		vb, err := cmd.Output()
 		if err != nil {
 			printf("failed to retrieve current executable version: %v", err)
@@ -580,34 +637,10 @@ func doSelfUpdate(config updateConfigTuple, useLocalVersion bool) (exit bool) {
 		}
 	}
 
-	execHash := util.MD5Sum(executablePath)[:7]
-	statName := fmt.Sprintf("agent-%s.stat", execHash)
-	tmpDir := filepath.Join(os.TempDir(), binaryName)
-	if err := os.MkdirAll(tmpDir, 0755); err != nil {
-		printf("failed to create temp dir: %v", err)
-		return
-	}
-
-	statFile := filepath.Join(tmpDir, statName)
-	if _, err := os.Stat(statFile); err == nil {
-		printf("found self-update stat file, waiting for another process to finish update...")
-		if fErr := fsnotifyx.ExitOnDeleteFile(context.Background(), printf, statFile); fErr != nil {
-			if errors.Is(fErr, fsnotifyx.ErrTimeout) {
-				os.Remove(statFile) // try to remove stat file
-			}
-			printf("failed to monitor path of stat file: %v", fErr)
-			return
-		}
-		exit = true
-		return
-	} else {
-		if !errors.Is(err, os.ErrNotExist) {
-			printf("failed to retrieve self-update stat at %s", statFile)
-			return
-		}
-	}
-
-	stat, err := os.OpenFile(statFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+	// Never treat disappearance of a public temporary file as evidence of
+	// installation. Contending agents skip this check rather than exit.
+	statFile := executablePath + ".update.lock"
+	stat, err := os.OpenFile(statFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err != nil {
 		printf("failed to create self-update stat file: %v", err)
 		return
@@ -632,7 +665,7 @@ func doSelfUpdate(config updateConfigTuple, useLocalVersion bool) (exit bool) {
 			printf("更新失败: %v", erru)
 			return
 		}
-		latest, err = updater.UpdateSelf(v, source.repo)
+		latest, err = installNewerRelease(updater, source.repo, executablePath, v)
 	default:
 		updater, erru := selfupdate.NewUpdater(selfupdate.Config{
 			BinaryName: binaryName,
@@ -641,7 +674,7 @@ func doSelfUpdate(config updateConfigTuple, useLocalVersion bool) (exit bool) {
 			printf("更新失败: %v", erru)
 			return
 		}
-		latest, err = updater.UpdateSelf(v, source.repo)
+		latest, err = installNewerRelease(updater, source.repo, executablePath, v)
 	}
 
 	if err != nil {
@@ -649,7 +682,7 @@ func doSelfUpdate(config updateConfigTuple, useLocalVersion bool) (exit bool) {
 		return
 	}
 
-	if !latest.Version.Equals(v) {
+	if latest != nil {
 		printf("已经更新至: %v, 正在结束进程", latest.Version)
 		exit = true
 	}
@@ -661,11 +694,15 @@ func handleUpgradeTaskWithConfig(config updateConfigTuple, gates taskFeatureGate
 		return
 	}
 	if doSelfUpdate(config, false) {
-		os.Exit(1)
+		exitAfterUpdate()
 	}
 }
 
 func handleTcpPingTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
+	handleTCPProbe(context.Background(), gates, task, result)
+}
+
+func handleTCPProbe(ctx context.Context, gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
 	if gates.disableSendQuery {
 		result.Data = "This server has disabled query sending"
 		return
@@ -676,7 +713,7 @@ func handleTcpPingTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *
 		result.Data = err.Error()
 		return
 	}
-	ipAddr, err := lookupIP(host)
+	ipAddr, err := lookupProbeIP(ctx, host)
 	if err != nil {
 		result.Data = err.Error()
 		return
@@ -684,7 +721,8 @@ func handleTcpPingTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *
 	addr := net.JoinHostPort(ipAddr, port)
 	printf("TCP-Ping Task: Pinging %s", addr)
 	start := time.Now()
-	conn, err := net.DialTimeout("tcp", addr, time.Second*10)
+	dialer := net.Dialer{Timeout: 10 * time.Second}
+	conn, err := dialer.DialContext(ctx, "tcp", addr)
 	if err != nil {
 		result.Data = err.Error()
 	} else {
@@ -695,12 +733,16 @@ func handleTcpPingTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *
 }
 
 func handleIcmpPingTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
+	handleICMPProbe(context.Background(), gates, task, result)
+}
+
+func handleICMPProbe(ctx context.Context, gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
 	if gates.disableSendQuery {
 		result.Data = "This server has disabled query sending"
 		return
 	}
 
-	ipAddr, err := lookupIP(task.GetData())
+	ipAddr, err := lookupProbeIP(ctx, task.GetData())
 	printf("ICMP-Ping Task: Pinging %s(%s)", task.GetData(), ipAddr)
 	if err != nil {
 		result.Data = err.Error()
@@ -711,7 +753,7 @@ func handleIcmpPingTaskWithConfig(gates taskFeatureGates, task *pb.Task, result 
 		pinger.SetPrivileged(true)
 		pinger.Count = 5
 		pinger.Timeout = time.Second * 20
-		err = pinger.Run() // Blocks until finished.
+		err = pinger.RunWithContext(ctx)
 	}
 	if err == nil {
 		stat := pinger.Statistics()
@@ -727,6 +769,10 @@ func handleIcmpPingTaskWithConfig(gates taskFeatureGates, task *pb.Task, result 
 }
 
 func handleHttpGetTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
+	handleHTTPProbe(context.Background(), gates, task, result)
+}
+
+func handleHTTPProbe(ctx context.Context, gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
 	if gates.disableSendQuery {
 		result.Data = "This server has disabled query sending"
 		return
@@ -738,11 +784,32 @@ func handleHttpGetTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *
 		result.Data = "invalid URL: only http and https schemes are supported"
 		return
 	}
-	resp, err := httpClient.Get(taskUrl)
-	printf("HTTP-GET Task: %s", taskUrl)
+	// Client.Get uses a background context and outlives a dashboard transfer.
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, taskUrl, nil)
+	if err != nil {
+		result.Data = "HTTP request failed"
+		return
+	}
+	resp, err := httpClient.Do(req)
+	if err != nil {
+		result.Data = "HTTP request failed"
+		if errors.Is(err, context.DeadlineExceeded) {
+			result.Data = "HTTP request timed out"
+		}
+		return
+	}
+	// Paths, queries and userinfo may contain credentials. Log only the origin.
+	printf("HTTP-GET Task: %s://%s", parsedURL.Scheme, parsedURL.Host)
 	if err == nil {
 		defer resp.Body.Close()
-		_, err = io.Copy(io.Discard, resp.Body)
+		// Never wait for upgraded connections, or drain arbitrary volumes of
+		// data just to report a status. Do not expose wire errors to the peer.
+		if resp.StatusCode != http.StatusSwitchingProtocols {
+			if _, err = io.Copy(io.Discard, io.LimitReader(resp.Body, 8<<20)); err != nil {
+				result.Data = "HTTP response read failed"
+				return
+			}
+		}
 	}
 	if err == nil {
 		// 检查 HTTP Response 状态
@@ -755,75 +822,74 @@ func handleHttpGetTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *
 		// 检查 SSL 证书信息
 		if resp.TLS != nil && len(resp.TLS.PeerCertificates) > 0 {
 			c := resp.TLS.PeerCertificates[0]
-			result.Data = c.Issuer.CommonName + "|" + c.NotAfter.String()
+			result.Data = httpProbeResultText(c.Issuer.CommonName) + "|" + c.NotAfter.String()
 		}
 		result.Successful = true
 	} else {
 		// HTTP 请求失败
-		result.Data = err.Error()
+		result.Data = httpProbeResultText(err.Error())
 	}
 }
 
 var commandTaskTimeout = 2 * time.Hour
 
 func handleCommandTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
+	handleCommandWithContext(context.Background(), gates, task, result)
+}
+func handleCommandWithContext(parent context.Context, gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
 	if gates.disableCommandExecute {
 		result.Data = "此 Agent 已禁止命令执行"
 		return
 	}
 	startedAt := time.Now()
-	endCh := make(chan struct{})
+	parent, finish, ok := agentProcesses.begin(parent)
+	if !ok {
+		result.Data = "task cancelled"
+		return
+	}
+	defer finish()
 	pg, err := processgroup.NewProcessExitGroup()
 	if err != nil {
 		// 进程组创建失败，直接退出
 		result.Data = err.Error()
 		return
 	}
-	timeout := time.NewTimer(commandTaskTimeout)
+	defer pg.Close()
+	ctx, cancel := context.WithTimeout(parent, commandTaskTimeout)
+	defer cancel()
 	cmd := processgroup.NewCommand(task.GetData())
-	var b bytes.Buffer
-	cmd.Stdout = &b
-	cmd.Env = os.Environ()
+	cmd.WaitDelay = 500 * time.Millisecond
+	// Continue draining stdout after the limit so a verbose command can finish.
+	// Even if every byte needs UTF-8 repair, the result fits a 4 MiB RPC.
+	output := truncatingBuffer{max: 1 << 20}
+	cmd.Stdout = &output
+	cmd.Env = util.ChildEnvironment(os.Environ())
 	if err = cmd.Start(); err != nil {
-		// Start failed: no process to wait on and the timeout goroutine has
-		// not been launched yet, so just release the timer before returning,
-		// otherwise it lingers for 2h.
-		timeout.Stop()
 		result.Data = err.Error()
 		return
 	}
-	pg.AddProcess(cmd)
-	// 超时协程只允许置标志位、终止进程组，不能碰 result：result 由本协程写入，
-	// 两边同时写 result.Data（以及并发调用 pg.Dispose）都是数据竞争。
-	var timedOut atomic.Bool
-	watcherDone := make(chan struct{})
-	go func() {
-		defer close(watcherDone)
-		select {
-		case <-timeout.C:
-			timedOut.Store(true)
-			pg.Dispose()
-		case <-endCh:
-			timeout.Stop()
-		}
-	}()
-	err = cmd.Wait()
-	// Always signal completion so the timeout goroutine exits and stops the
-	// timer, regardless of whether the command succeeded or failed. The
-	// previous code only closed endCh on success, stranding one goroutine and
-	// one 2h timer for every non-zero-exit command.
-	close(endCh)
-	<-watcherDone
+	if err = pg.AddProcess(cmd); err == nil {
+		err = processgroup.ResumeMainThread(cmd)
+	}
 	if err != nil {
-		if timedOut.Load() {
-			result.Data = "任务执行超时\n"
+		killAndReapAfterStart(cmd, processGroupID(cmd))
+		result.Data = err.Error()
+		return
+	}
+	// Kill the group while the leader still pins its ID, not after pipe drain.
+	err = <-waitTaskProcess(ctx, cmd, pg.ReapDescendants)
+	result.Data = strings.ToValidUTF8(output.buf.String(), "�")
+	if output.full {
+		result.Data += "\n[output truncated]"
+	}
+	if err != nil {
+		if ctx.Err() == context.DeadlineExceeded {
+			result.Data = "任务执行超时\n" + result.Data
 		}
-		result.Data += fmt.Sprintf("%s\n%s", b.String(), err.Error())
+		result.Data += "\n" + err.Error()
 	} else {
-		result.Data = b.String()
 		result.Successful = true
 	}
-	pg.Dispose()
 	result.Delay = float32(time.Since(startedAt).Seconds())
 }
 
@@ -932,8 +998,15 @@ func validateRotatedClientSecret(secret string) error {
 // cannot drop a transfer mid-flight (dashboard would wait the full 24h
 // timeout sweep).
 func handleApplyConfigTask(task *pb.Task, result *pb.TaskResult) {
+	handleApplyConfigInSession(context.Background(), task, result)
+}
+func handleApplyConfigInSession(ctx context.Context, task *pb.Task, result *pb.TaskResult) {
 	reloadMu.Lock()
 	defer reloadMu.Unlock()
+	if ctx.Err() != nil {
+		result.Data = "session closed"
+		return
+	}
 
 	config := loadRuntimeConfig()
 	tmpConfig, ok := parseApplyConfigLocked(config, task, result)
@@ -965,21 +1038,35 @@ func handleApplyConfigTask(task *pb.Task, result *pb.TaskResult) {
 //     a later transfer push supersedes an earlier transfer push (10s last-
 //     arrival wins, exactly what the dashboard's cancel/revert flow needs).
 func handleServerTransferApplyTask(task *pb.Task, result *pb.TaskResult) {
+	handleServerTransferInSession(context.Background(), task, result)
+}
+func handleServerTransferInSession(ctx context.Context, task *pb.Task, result *pb.TaskResult) {
 	reloadMu.Lock()
 	defer reloadMu.Unlock()
+	if ctx.Err() != nil {
+		result.Data = "session closed"
+		return
+	}
 
 	config := loadRuntimeConfig()
 	tmpConfig, ok := parseApplyConfigLocked(config, task, result)
 	if !ok {
 		return
 	}
-	if err := validateRotatedClientSecret(tmpConfig.ClientSecret); err != nil {
+	// Only an actual rotation requires a generated secret. A cancellation
+	// restores the current credentials, which may have been chosen by hand.
+	canceling := reloadTimer != nil && reloadIsTransfer && tmpConfig.ClientSecret == config.ClientSecret && tmpConfig.Server == config.Server && tmpConfig.UUID == config.UUID
+	if err := validateRotatedClientSecret(tmpConfig.ClientSecret); err != nil && !canceling {
 		printf("Rejecting ServerTransferApply: %v", err)
 		result.Data = err.Error()
 		return
 	}
 	if !tmpConfig.TLS || tmpConfig.InsecureTLS {
 		result.Data = "ServerTransferApply rejected: rotated secret cannot be delivered over plaintext or InsecureTLS"
+		return
+	}
+	if !canceling && !tmpConfig.ConnectionSurvivesRestart() {
+		result.Data = "ServerTransferApply rejected: conflicting NZ_ connection overrides"
 		return
 	}
 	scheduleConfigReload(tmpConfig, true)
@@ -994,6 +1081,11 @@ func parseApplyConfigLocked(config *model.AgentConfig, task *pb.Task, result *pb
 	if config.DisableCommandExecute {
 		result.Data = "此 Agent 已禁止命令执行 (DisableCommandExecute)"
 		return model.AgentConfig{}, false
+	}
+	// Merge successive partial edits, but never inherit credentials from a
+	// pending transfer: a second transfer may be a cancellation.
+	if reloadTimer != nil && pendingEditTimer == reloadTimer && pendingOrdinaryEdit != nil {
+		config = pendingOrdinaryEdit
 	}
 	tmpConfig := config.Clone()
 	if err := json.Unmarshal([]byte(task.GetData()), &tmpConfig); err != nil {
@@ -1014,6 +1106,11 @@ func parseApplyConfigLocked(config *model.AgentConfig, task *pb.Task, result *pb
 // the closure so a fired-but-not-yet-run stale callback can detect that a
 // newer ApplyConfig has already superseded it.
 func scheduleConfigReload(cfg model.AgentConfig, isTransfer bool) {
+	// A transfer and its cancellation overlay the same accepted ordinary
+	// edits. Never use the outgoing transfer's settings as the cancel baseline.
+	if reloadTimer == nil || pendingEditTimer != reloadTimer {
+		pendingOrdinaryEdit = nil
+	}
 	if reloadTimer != nil {
 		reloadTimer.Stop()
 		println("Superseding pending reload with newer config")
@@ -1026,6 +1123,10 @@ func scheduleConfigReload(cfg model.AgentConfig, isTransfer bool) {
 	})
 	reloadTimer = timer
 	reloadIsTransfer = isTransfer
+	pendingEditTimer, pendingEdit = timer, &pendingConfig
+	if !isTransfer {
+		pendingOrdinaryEdit = pendingEdit
+	}
 }
 
 // applyPendingReload commits cfg to disk, the runtime snapshot and the locked
@@ -1051,21 +1152,36 @@ func applyPendingReload(thisTimer *time.Timer, cfg model.AgentConfig) {
 	// reasoning. The save runs under reloadMu so concurrent
 	// handleApplyConfigTask calls cannot observe a half-committed state
 	// (timer cleared but agentConfig not yet swapped).
+	// A fired timer can never retry a failed save. Release the interlock on
+	// both paths; only a durable commit publishes a new runtime generation.
+	clearPending := func() {
+		reloadTimer, reloadIsTransfer = nil, false
+		pendingEditTimer, pendingEdit, pendingOrdinaryEdit = nil, nil, nil
+	}
 	if err := commitPendingRuntimeConfig(cfg, func() {
-		reloadTimer = nil
-		reloadIsTransfer = false
+		// Fence the old dashboard under reloadMu, before publishing the new
+		// credentials. A waiting apply must recheck its context after locking.
+		if session := activeSession.Load(); session != nil {
+			session.signalExit(context.Canceled)
+			session.cancelLongLivedTasks(context.Canceled)
+		}
+		clearPending()
 	}, notifyReloadWorker); err != nil {
+		clearPending()
 		printf("Save new config failed: %v", err)
-		// Leave reloadTimer in place so a retry from the dashboard can
-		// supersede it; clearing it here would let the dashboard believe
-		// the rotation succeeded.
-		return
 	}
 }
 
 func lookupIP(hostOrIp string) (string, error) {
+	return lookupProbeIP(context.Background(), hostOrIp)
+}
+
+func lookupProbeIP(ctx context.Context, hostOrIp string) (string, error) {
+	if strings.EqualFold(strings.TrimSuffix(hostOrIp, "."), "localhost") {
+		return "127.0.0.1", nil
+	}
 	if net.ParseIP(hostOrIp) == nil {
-		ips, err := dnsResolver.LookupIPAddr(context.Background(), hostOrIp)
+		ips, err := dnsResolver.LookupIPAddr(ctx, hostOrIp)
 		if err != nil {
 			return "", err
 		}

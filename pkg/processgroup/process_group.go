@@ -39,23 +39,25 @@ func NewCommand(arg string) *exec.Cmd {
 	// The caller is authenticated via TLS + client-secret; shell expansion is
 	// intentional so operators can use pipes, redirections, and built-ins.
 	cmd := exec.Command("sh", "-c", arg) // #nosec G204 -- intentional shell execution for TaskTypeCommand
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	// A process group alone still lets a task join other groups in the
+	// agent's session. Setsid creates both a private session and a group.
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd
 }
 
 // NewExecCommandContext 用于 MCP server.exec — 直接指定可执行文件 + args，
-// 不经过 "sh -c"。保持 Setpgid=true，方便 ProcessExitGroup.Dispose 整组回收。
+// 不经过 "sh -c"。保持 Setsid=true，方便 ProcessExitGroup.Dispose 整组回收。
 func NewExecCommandContext(ctx context.Context, name string, args ...string) *exec.Cmd {
 	cmd := exec.CommandContext(ctx, name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd
 }
 
-// NewExecCommand: Setpgid=true, no context binding — caller owns timeout/cancel
+// NewExecCommand: Setsid=true, no context binding — caller owns timeout/cancel
 // so exec.CommandContext can't race-kill the leader before our pgid-wide kill.
 func NewExecCommand(name string, args ...string) *exec.Cmd {
 	cmd := exec.Command(name, args...)
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 	return cmd
 }
 
@@ -83,7 +85,7 @@ func (g *ProcessExitGroup) Dispose() error {
 	return nil
 }
 
-// ReapDescendants 在 leader 已经被 cmd.Wait 收过的场景下使用。
+// ReapDescendants 应在 cmd.Wait 回收组长前使用，防止进程组 ID 被复用。
 // 仅向整组发 SIGKILL 让内核清掉孤立的孙子进程；不再调 c.Wait，
 // 否则会和外层 cmd.Wait 形成 ECHILD 或被孙子持有的 stdout 阻塞。
 func (g *ProcessExitGroup) ReapDescendants() {
@@ -111,8 +113,12 @@ func (g *ProcessExitGroup) AddProcess(cmd *exec.Cmd) error {
 	// 会回到历史修复 0290813 (#123) 明确禁止的"对未验证 pid 发组 kill"路径。
 	pgid := 0
 	if cmd != nil && cmd.Process != nil {
-		if p, err := syscall.Getpgid(cmd.Process.Pid); err == nil {
+		if p, err := syscall.Getpgid(cmd.Process.Pid); err == nil && p == cmd.Process.Pid {
 			pgid = p
+		} else if cmd.SysProcAttr != nil && cmd.SysProcAttr.Setsid && cmd.ProcessState == nil && cmd.Process.Pid > 0 {
+			// Successful setsid is guaranteed by Start. Darwin/FreeBSD may
+			// hide the group of an exited but still unreaped session leader.
+			pgid = cmd.Process.Pid
 		}
 	}
 	g.pgids = append(g.pgids, pgid)

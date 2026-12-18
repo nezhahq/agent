@@ -9,8 +9,6 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
-	"fmt"
-	"math/rand"
 	"net"
 	"net/http"
 	"net/url"
@@ -78,7 +76,8 @@ var (
 )
 
 func (r *uTLSHTTPRoundTripperImpl) RoundTrip(req *http.Request) (*http.Response, error) {
-	req.Header = r.headers
+	req = req.Clone(req.Context())
+	req.Header = r.headers.Clone()
 
 	if req.URL.Scheme != "https" {
 		return r.backdropTransport.RoundTrip(req)
@@ -88,7 +87,7 @@ func (r *uTLSHTTPRoundTripperImpl) RoundTrip(req *http.Request) (*http.Response,
 		if effectivePort == "" {
 			effectivePort = "443"
 		}
-		if r.getShouldConnectWithH1(fmt.Sprintf("%v:%v", req.URL.Hostname(), effectivePort)) {
+		if r.getShouldConnectWithH1(net.JoinHostPort(req.URL.Hostname(), effectivePort)) {
 			resp, err := r.httpsH1Transport.RoundTrip(req)
 			if errors.Is(err, errEAGAIN) {
 				continue
@@ -116,13 +115,16 @@ func (r *uTLSHTTPRoundTripperImpl) getShouldConnectWithH1(domainName string) boo
 func (r *uTLSHTTPRoundTripperImpl) setShouldConnectWithH1(domainName string) {
 	r.accessConnectWithH1.Lock()
 	defer r.accessConnectWithH1.Unlock()
+	if len(r.connectWithH1) >= 1024 {
+		clear(r.connectWithH1)
+	}
 	r.connectWithH1[domainName] = true
 }
 
 func (r *uTLSHTTPRoundTripperImpl) clearShouldConnectWithH1(domainName string) {
 	r.accessConnectWithH1.Lock()
 	defer r.accessConnectWithH1.Unlock()
-	r.connectWithH1[domainName] = false
+	delete(r.connectWithH1, domainName)
 }
 
 func getPendingConnectionID(dest string, alpnIsH2 bool) pendingConnKey {
@@ -131,7 +133,19 @@ func getPendingConnectionID(dest string, alpnIsH2 bool) pendingConnKey {
 
 func (r *uTLSHTTPRoundTripperImpl) putConn(addr string, alpnIsH2 bool, conn net.Conn) {
 	connId := getPendingConnectionID(addr, alpnIsH2)
-	r.pendingConn[connId] = newUnclaimedConnection(conn, time.Minute)
+	if previous := r.pendingConn[connId]; previous != nil {
+		previous.tick()
+	}
+	pending := &unclaimedConnection{Conn: conn}
+	r.pendingConn[connId] = pending
+	time.AfterFunc(10*time.Second, func() {
+		r.accessDialingConnection.Lock()
+		if r.pendingConn[connId] == pending {
+			delete(r.pendingConn, connId)
+		}
+		r.accessDialingConnection.Unlock()
+		pending.tick()
+	})
 }
 
 func (r *uTLSHTTPRoundTripperImpl) getConn(addr string, alpnIsH2 bool) net.Conn {
@@ -221,6 +235,12 @@ func (r *uTLSHTTPRoundTripperImpl) dialTLS(ctx context.Context, addr string) (*u
 	if err != nil {
 		return nil, err
 	}
+	// Bound the physical socket even if peer control frames keep an HTTP/2
+	// reader active after the last request has already finished.
+	if err := conn.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+		conn.Close()
+		return nil, err
+	}
 	uconn := utls.UClient(conn, config, r.clientHelloID)
 	if net.ParseIP(config.ServerName) != nil {
 		err := uconn.RemoveSNIExtension()
@@ -236,33 +256,36 @@ func (r *uTLSHTTPRoundTripperImpl) dialTLS(ctx context.Context, addr string) (*u
 		uconn.Close()
 		return nil, err
 	}
+	// Browser presets rewrite the config during the initial handshake. Do
+	// not allow a second handshake on a live HTTP connection.
+	config.Renegotiation = utls.RenegotiateNever
 	return uconn, nil
 }
 
 func (r *uTLSHTTPRoundTripperImpl) init() {
-	min := 1 << 13
-	max := 1 << 14
-
+	// Probes discard response bodies. Avoid decompressing them and limit the
+	// memory retained per origin, including HPACK metadata and idle sockets.
 	r.httpsH2Transport = &http2.Transport{
-		DialTLS: func(network, addr string, cfg *tls.Config) (net.Conn, error) {
-			return r.dialOrGetTLSWithExpectedALPN(context.Background(), addr, true)
+		DialTLSContext: func(ctx context.Context, network, addr string, cfg *tls.Config) (net.Conn, error) {
+			return r.dialOrGetTLSWithExpectedALPN(ctx, addr, true)
 		},
-		MaxReadFrameSize:          16384,
-		MaxDecoderHeaderTableSize: uint32(rand.Intn(max-min) + min),
+		DisableCompression: true,
+		IdleConnTimeout:    15 * time.Second,
+		MaxHeaderListSize:  256 << 10,
+		MaxReadFrameSize:   16384,
+		// Repeated indexed names incur work proportional to their decoded
+		// length. Probes need little dynamic state, not a browser-sized table.
+		MaxDecoderHeaderTableSize: 256,
 	}
 	r.httpsH1Transport = &http.Transport{
+		DisableCompression:     true,
+		IdleConnTimeout:        15 * time.Second,
+		MaxResponseHeaderBytes: 256 << 10,
+		MaxIdleConns:           32,
 		DialTLSContext: func(ctx context.Context, network string, addr string) (net.Conn, error) {
 			return r.dialOrGetTLSWithExpectedALPN(ctx, addr, false)
 		},
 	}
-}
-
-func newUnclaimedConnection(conn net.Conn, expireTime time.Duration) *unclaimedConnection {
-	c := &unclaimedConnection{
-		Conn: conn,
-	}
-	time.AfterFunc(expireTime, c.tick)
-	return c
 }
 
 type unclaimedConnection struct {

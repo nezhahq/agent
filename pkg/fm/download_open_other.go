@@ -21,3 +21,14 @@ func openDownloadFile(path string) (downloadFile, error) {
 	}
 	return file, nil
 }
+
+func openUploadFile(path string) (*os.File, error) {
+	if info, err := os.Stat(path); err == nil && !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("not a regular file: %s", path)
+	}
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_WRONLY, 0666)
+	if err != nil {
+		return nil, err
+	}
+	return prepareUploadFile(f)
+}

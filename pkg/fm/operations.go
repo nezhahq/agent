@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	pb "github.com/nezhahq/agent/proto"
 )
@@ -22,10 +24,64 @@ var currentUserHomeDir = func() (string, error) {
 	return usr.HomeDir, nil
 }
 
+var errLargeListing = errors.New("directory listing exceeds protocol budget")
+
+// Preserve sorted listings, but account for names and object count before
+// appending each batch. Legacy peers cannot reassemble a split list frame.
+func (t *Task) readListing(dir string) ([]fs.DirEntry, error) {
+	framed := t.framed.Load()
+	budget := framedFrameMaxBytes - 8 - len(dir)
+	if framed {
+		budget = 8*framedFrameMaxBytes - 9 - len(dir)
+	}
+	if len(dir) > framedFrameMaxBytes-9 {
+		return nil, errLargeListing
+	}
+	// Opening a FIFO as a directory with os.Open can wait for a writer.
+	root, err := os.OpenRoot(dir)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+	f, err := root.Open(".")
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var entries []fs.DirEntry
+	for {
+		if err := context.Cause(t.context); err != nil {
+			return nil, err
+		}
+		batch, err := f.ReadDir(256)
+		for _, entry := range batch {
+			budget -= 2 + len(entry.Name())
+			if framed {
+				budget--
+			}
+			if budget < 0 || len(entries) >= 65536 {
+				return nil, errLargeListing
+			}
+			entries = append(entries, entry)
+		}
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
+	slices.SortFunc(entries, func(a, b fs.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	return entries, nil
+}
+
 func (t *Task) listDir(dir string) error {
 	var entries []fs.DirEntry
 	var err error
-	entries, err = os.ReadDir(dir)
+	entries, err = t.readListing(dir)
+	if errors.Is(err, errLargeListing) {
+		return t.sender.Send(&pb.IOStreamData{Data: CreateErr(err)})
+	}
 	if err != nil {
 		// 回退到主目录只能尝试一次：服务账号的主目录常常不存在或不可读
 		// （例如 /nonexistent），循环重试会让这个协程永久空转占满一个 CPU。
@@ -34,7 +90,7 @@ func (t *Task) listDir(dir string) error {
 			return t.sender.Send(&pb.IOStreamData{Data: CreateErr(userErr)})
 		}
 		dir = homeDir + string(filepath.Separator)
-		entries, err = os.ReadDir(dir)
+		entries, err = t.readListing(dir)
 		if err != nil {
 			return t.sender.Send(&pb.IOStreamData{Data: CreateErr(err)})
 		}
@@ -84,6 +140,9 @@ func (t *Task) download(path string) error {
 		t.printf("Error getting file info: %s", err)
 		return t.sender.Send(&pb.IOStreamData{Data: CreateErr(err)})
 	}
+	if !fileInfo.Mode().IsRegular() {
+		return t.sender.Send(&pb.IOStreamData{Data: CreateErr(errors.New("not a regular file"))})
+	}
 	fileSize := fileInfo.Size()
 	framed := t.framed.Load()
 	// 旧协议没有结束帧，对端靠“收够声明的字节数”判断下载完成，0 字节的文件
@@ -92,6 +151,14 @@ func (t *Task) download(path string) error {
 		return t.sender.Send(&pb.IOStreamData{Data: CreateErr(errors.New("requested file is empty"))})
 	}
 
+	// Virtual files can report size zero while returning content. A successful
+	// zero-byte transfer would silently discard those bytes.
+	if fileSize == 0 {
+		var probe [1]byte
+		if n, err := file.Read(probe[:]); n != 0 || err != io.EOF {
+			return t.sender.Send(&pb.IOStreamData{Data: CreateErr(errors.New("file size unavailable"))})
+		}
+	}
 	var header bytes.Buffer
 	headerData := CreateFile(&header, uint64(fileSize))
 	if err := t.sender.Send(&pb.IOStreamData{Data: headerData}); err != nil {
@@ -105,6 +172,18 @@ func (t *Task) download(path string) error {
 	// 字节会被对端当成后续的协议帧；被截短时对端会一直等下去，所以要明确报错。
 	declaredContent := io.LimitReader(file, fileSize)
 	sentBytes := int64(0)
+	sendReadError := func(err error) error {
+		frame := CreateErr(err)
+		if !framed {
+			if len(frame) >= framedFrameMaxBytes {
+				frame = frame[:4096]
+			}
+			if int64(len(frame)) == fileSize-sentBytes {
+				frame = append(frame, ' ')
+			}
+		}
+		return t.sender.Send(&pb.IOStreamData{Data: frame})
+	}
 	for {
 		if err := t.context.Err(); err != nil {
 			return context.Cause(t.context)
@@ -121,8 +200,12 @@ func (t *Task) download(path string) error {
 		// 网络文件系统会短读，短的分片若恰好以错误标识开头就会被当成错误中止下载。
 		read, readErr := io.ReadFull(declaredContent, chunk[chunkPrefixBytes:])
 		if readErr == io.ErrUnexpectedEOF {
-			// 文件的最后一片：不足一整片，照常发出，下一轮读到 EOF 结束。
-			readErr = nil
+			// Legacy peers distinguish the last chunk only by its exact length.
+			if !framed && int64(read) < fileSize-sentBytes {
+				readErr = io.EOF
+			} else {
+				readErr = nil
+			}
 		}
 		if readErr != nil {
 			bufPool.Put(buffer)
@@ -130,7 +213,7 @@ func (t *Task) download(path string) error {
 				if sentBytes < fileSize {
 					shortened := fmt.Errorf("file changed during download: sent %d of %d bytes", sentBytes, fileSize)
 					t.printf("Error reading file: %s", shortened)
-					return t.sender.Send(&pb.IOStreamData{Data: CreateErr(shortened)})
+					return sendReadError(shortened)
 				}
 				if framed {
 					return t.sender.Send(&pb.IOStreamData{Data: createDownloadEnd(uint64(sentBytes))})
@@ -138,7 +221,7 @@ func (t *Task) download(path string) error {
 				return nil
 			}
 			t.printf("Error reading file: %s", readErr)
-			return t.sender.Send(&pb.IOStreamData{Data: CreateErr(readErr)})
+			return sendReadError(readErr)
 		}
 		if err := t.sender.Send(&pb.IOStreamData{Data: chunk[:chunkPrefixBytes+read]}); err != nil {
 			bufPool.Put(buffer)
@@ -151,13 +234,33 @@ func (t *Task) download(path string) error {
 	}
 }
 
+func prepareUploadFile(f *os.File) (*os.File, error) {
+	info, err := f.Stat()
+	if err == nil && !info.Mode().IsRegular() {
+		err = errors.New("not a regular upload target")
+	}
+	if err == nil {
+		err = f.Truncate(0)
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+
 func (t *Task) upload(path string, fileSize uint64) error {
-	file, err := os.Create(path)
+	file, err := openUploadFile(path)
 	if err != nil {
 		t.printf("Error creating file: %s", err)
 		return t.rejectUploadAfterDrainingBody(err, fileSize)
 	}
-	defer file.Close()
+	closed := false
+	defer func() {
+		if !closed {
+			_ = file.Close()
+		}
+	}()
 
 	totalReceived := uint64(0)
 	t.printf("receiving file: %s, size: %d", file.Name(), fileSize)
@@ -180,6 +283,14 @@ func (t *Task) upload(path string, fileSize uint64) error {
 			return t.rejectUploadAfterDrainingBody(writeErr, fileSize-arrived)
 		}
 		totalReceived += uint64(bytesWritten)
+	}
+	// Delayed filesystem errors must not be acknowledged as success.
+	if err := file.Sync(); err != nil {
+		return t.rejectUploadAfterDrainingBody(err, 0)
+	}
+	closed = true
+	if err := file.Close(); err != nil {
+		return t.rejectUploadAfterDrainingBody(err, 0)
 	}
 	t.printf("received file %s.", file.Name())
 	return t.sender.Send(&pb.IOStreamData{Data: completeIdentifier})

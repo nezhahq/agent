@@ -23,22 +23,44 @@ func NewSingleStackHTTPClient(httpTimeout, dialTimeout, keepAliveTimeout time.Du
 	transport := &http.Transport{
 		Proxy:             http.ProxyFromEnvironment,
 		ForceAttemptHTTP2: false,
+		DisableKeepAlives: true, DisableCompression: true,
+		// IP lookups expect tiny replies. The client deadline alone does not
+		// bound independent transport handshakes or idle pooled connections.
+		MaxResponseHeaderBytes: 64 << 10,
+		TLSHandshakeTimeout:    10 * time.Second,
+		IdleConnTimeout:        20 * time.Second,
 		DialContext: func(ctx context.Context, network string, addr string) (net.Conn, error) {
-			ip, err := resolveIP(addr, ipv6)
+			// Transport dials may continue independently of the original request.
+			if httpTimeout > 0 {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithTimeout(ctx, httpTimeout)
+				defer cancel()
+			}
+			ip, err := resolveIP(ctx, addr, ipv6)
 			if err != nil {
 				return nil, err
 			}
-			return dialer.DialContext(ctx, network, ip)
+			conn, err := dialer.DialContext(ctx, network, ip)
+			// The TLS reader can be writing protocol messages during cancellation.
+			// Bound both directions on the underlying single-use socket.
+			if err == nil && httpTimeout > 0 {
+				if err = conn.SetDeadline(time.Now().Add(httpTimeout)); err != nil {
+					conn.Close()
+					return nil, err
+				}
+			}
+			return conn, err
 		},
 	}
 
 	return &http.Client{
-		Transport: transport,
-		Timeout:   httpTimeout,
+		Transport:     transport,
+		Timeout:       httpTimeout,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 }
 
-func resolveIP(addr string, ipv6 bool) (string, error) {
+func resolveIP(ctx context.Context, addr string, ipv6 bool) (string, error) {
 	host, port, err := net.SplitHostPort(addr)
 	if err != nil {
 		return "", err
@@ -49,9 +71,12 @@ func resolveIP(addr string, ipv6 bool) (string, error) {
 		dnsServers = DNSServersV4
 	}
 
-	res, err := LookupIP(host)
+	res, err := lookupIPWithContext(ctx, host)
 	if err != nil {
 		for _, server := range dnsServers {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			r := &net.Resolver{
 				PreferGo: true,
 				Dial: func(ctx context.Context, network, address string) (net.Conn, error) {
@@ -61,7 +86,7 @@ func resolveIP(addr string, ipv6 bool) (string, error) {
 					return d.DialContext(ctx, "udp", server)
 				},
 			}
-			res, err = r.LookupIP(context.Background(), "ip", host)
+			res, err = r.LookupIP(ctx, "ip", host)
 			if err == nil {
 				break
 			}

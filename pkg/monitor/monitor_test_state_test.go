@@ -1,6 +1,7 @@
 package monitor
 
 import (
+	"context"
 	"maps"
 	"slices"
 	"testing"
@@ -26,7 +27,7 @@ type monitorProbeSnapshot struct {
 	loadState         hostStateFunc[*psLoad.AvgStat]
 	nicState          hostStateFunc[[]uint64]
 	temperature       hostStateFunc[[]model.SensorTemperature]
-	fetchIP           func([]string, bool) string
+	fetchIP           func(context.Context, []string, bool) string
 	temperatureUpdate func()
 }
 
@@ -45,6 +46,7 @@ type monitorMetricStateSnapshot struct {
 	failedStartedAt    time.Time
 	latestRetryAt      time.Time
 	geoQueryIP         string
+	lastIPv4, lastIPv6 string
 	countryCode        string
 	geoIPChanged       bool
 }
@@ -85,7 +87,7 @@ func captureMonitorTestState() monitorTestStateSnapshot {
 			temperatureStat: slices.Clone(temperatureStat), updateTempStatus: updateTempStatus.Load(),
 			hostAttempts: maps.Clone(hostDataFetchAttempts), statAttempts: maps.Clone(statDataFetchAttempts),
 			retryTimes: retryTimes, failedStartedAt: failedStartedAt, latestRetryAt: latestRetryAt,
-			geoQueryIP: geoQueryIP, countryCode: countryCode, geoIPChanged: geoIPChanged,
+			geoQueryIP: geoQueryIP, countryCode: countryCode, geoIPChanged: geoIPChanged, lastIPv4: lastIPv4, lastIPv6: lastIPv6,
 		},
 	}
 }
@@ -120,6 +122,7 @@ func (s monitorTestStateSnapshot) restore() {
 	hostDataFetchAttempts = maps.Clone(s.metrics.hostAttempts)
 	statDataFetchAttempts = maps.Clone(s.metrics.statAttempts)
 	retryTimes, failedStartedAt, latestRetryAt = s.metrics.retryTimes, s.metrics.failedStartedAt, s.metrics.latestRetryAt
+	lastIPv4, lastIPv6 = s.metrics.lastIPv4, s.metrics.lastIPv6
 	geoQueryIP, countryCode, geoIPChanged = s.metrics.geoQueryIP, s.metrics.countryCode, s.metrics.geoIPChanged
 }
 
@@ -179,6 +182,7 @@ func seedMonitorMetricState(state monitorMetricStateSnapshot) {
 	hostDataFetchAttempts = maps.Clone(state.hostAttempts)
 	statDataFetchAttempts = maps.Clone(state.statAttempts)
 	retryTimes, failedStartedAt, latestRetryAt = state.retryTimes, state.failedStartedAt, state.latestRetryAt
+	lastIPv4, lastIPv6 = state.lastIPv4, state.lastIPv6
 	geoQueryIP, countryCode, geoIPChanged = state.geoQueryIP, state.countryCode, state.geoIPChanged
 }
 
@@ -192,7 +196,7 @@ func assertMonitorMetricState(t *testing.T, want monitorMetricStateSnapshot) {
 		!maps.Equal(got.hostAttempts, want.hostAttempts) || !maps.Equal(got.statAttempts, want.statAttempts) ||
 		got.retryTimes != want.retryTimes || !got.failedStartedAt.Equal(want.failedStartedAt) ||
 		!got.latestRetryAt.Equal(want.latestRetryAt) || got.geoQueryIP != want.geoQueryIP ||
-		got.countryCode != want.countryCode || got.geoIPChanged != want.geoIPChanged {
+		got.countryCode != want.countryCode || got.geoIPChanged != want.geoIPChanged || got.lastIPv4 != want.lastIPv4 || got.lastIPv6 != want.lastIPv6 {
 		t.Fatalf("restored monitor metric state = %+v, want %+v", got, want)
 	}
 }

@@ -35,7 +35,7 @@ func TestMonitorUsesAuthoritativeSnapshotReferenceFields(t *testing.T) {
 		observedDisk, _ = ctx.Value(disk.DiskKey).([]string)
 		return 3, nil
 	}
-	fetchIPProbe = func(endpoints []string, isV6 bool) string {
+	fetchIPProbe = func(_ context.Context, endpoints []string, isV6 bool) string {
 		observedEndpointsLock.Lock()
 		defer observedEndpointsLock.Unlock()
 		observedEndpoints = append(observedEndpoints, endpoints)
@@ -64,6 +64,9 @@ func TestMonitorUsesAuthoritativeSnapshotReferenceFields(t *testing.T) {
 	}
 	if !slices.Equal(observedDisk, []string{"/data"}) {
 		t.Fatalf("disk probe allowlist = %v, want [/data]", observedDisk)
+	}
+	if len(observedEndpoints) != 2 {
+		t.Fatalf("observed %d lookups, want both IP families", len(observedEndpoints))
 	}
 	for _, endpoints := range observedEndpoints {
 		if !slices.Equal(endpoints, []string{"https://ip.example.test"}) {
@@ -106,7 +109,7 @@ func TestFetchIPUsesDefaultEndpointsWhenSnapshotEndpointsAreEmpty(t *testing.T) 
 	originalFetchIPProbe := fetchIPProbe
 	var observed [][]string
 	var observedLock sync.Mutex
-	fetchIPProbe = func(endpoints []string, isV6 bool) string {
+	fetchIPProbe = func(_ context.Context, endpoints []string, isV6 bool) string {
 		observedLock.Lock()
 		defer observedLock.Unlock()
 		observed = append(observed, endpoints)

@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os/exec"
+	"path/filepath"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -53,10 +54,15 @@ func NewCommand(args string) *exec.Cmd {
 	// TaskTypeCommand is a deliberate remote command execution feature.
 	// The caller is authenticated via TLS + client-secret; shell expansion via
 	// cmd.exe /c is intentional so operators can use pipes and built-ins.
-	cmd := exec.Command("cmd") // #nosec G204 -- intentional shell execution for TaskTypeCommand
+	system, err := windows.GetSystemDirectory()
+	cmd := exec.Command(filepath.Join(system, "cmd.exe"))
+	if err != nil {
+		cmd.Err = err
+	}
+	// /s strips exactly our outer quotes. Start suspended until job assignment.
 	cmd.SysProcAttr = &windows.SysProcAttr{
-		CmdLine:       fmt.Sprintf("/c %s", args),
-		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP,
+		CmdLine:       fmt.Sprintf(`cmd.exe /d /s /c "%s"`, args),
+		CreationFlags: windows.CREATE_NEW_PROCESS_GROUP | windows.CREATE_SUSPENDED,
 	}
 	return cmd
 }

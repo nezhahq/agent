@@ -55,6 +55,9 @@ func TestRuntimeConfigMonitorUsesOneCallerSnapshotAfterBPublishes(t *testing.T) 
 	if err != nil {
 		t.Fatalf("reportState: %v", err)
 	}
+	if geoipReported {
+		t.Error("previous generation report acknowledged on the new dashboard")
+	}
 	if err := observation.validate(snapshotA); err != nil {
 		t.Fatal(err)
 	}
@@ -161,8 +164,8 @@ func (o *reportMonitorSnapshotObservation) validate(snapshotA *model.AgentConfig
 			return fmt.Errorf("%s observed mixed or aliased generation: %+v", dependency, observed)
 		}
 	}
-	if o.calls["mark_geo_ip_reported"] != 1 {
-		return fmt.Errorf("mark GeoIP reported calls = %d, want exactly 1", o.calls["mark_geo_ip_reported"])
+	if o.calls["mark_geo_ip_reported"] != 0 {
+		return fmt.Errorf("superseded generation marked the current IP cache reported %d times", o.calls["mark_geo_ip_reported"])
 	}
 	return nil
 }

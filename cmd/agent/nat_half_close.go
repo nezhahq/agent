@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"io"
 	"time"
 
 	pb "github.com/nezhahq/agent/proto"
@@ -72,7 +73,12 @@ func (s *natSession) finishLocalRead(tail []byte, readErr error) natReaderResult
 			return natReaderResult{kind: natReaderStreamSendFailed, err: err}
 		}
 	}
-	if err := s.owner.Send(&pb.IOStreamData{Data: []byte(readErr.Error())}); err != nil {
+	// The dashboard relays these bytes verbatim. Only the legacy EOF marker
+	// belongs on the wire; abort a failed backend instead of leaking addresses.
+	if !errors.Is(readErr, io.EOF) {
+		return natReaderResult{kind: natReaderStreamSendFailed, err: readErr}
+	}
+	if err := s.owner.Send(&pb.IOStreamData{Data: []byte(io.EOF.Error())}); err != nil {
 		return natReaderResult{kind: natReaderStreamSendFailed, err: err}
 	}
 	shutdownResult := s.owner.CloseSendAfterQuiescence(graceContext)

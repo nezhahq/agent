@@ -2,7 +2,7 @@ import os
 import time
 import hashlib
 import requests
-from github import Github
+import tempfile
 
 ATOMGIT_API = "https://api.atomgit.com/api/v5"
 ATOMGIT_OWNER = "naiba"
@@ -18,9 +18,11 @@ def download_verified_assets(release):
     for attempt in range(1, MAX_DOWNLOAD_ATTEMPTS + 1):
         files = []
         downloaded_all = True
-        for asset in release.get_assets():
-            name = asset.name
-            response = requests.get(asset.browser_download_url)
+        for asset in release["assets"]:
+            name = asset["name"]
+            if not name or os.path.basename(name) != name or name in (".", ".."):
+                raise SystemExit("Invalid release asset name")
+            response = requests.get(asset["browser_download_url"], timeout=120)
             if response.status_code == 200:
                 with open(name, "wb") as f:
                     f.write(response.content)
@@ -39,17 +41,16 @@ def download_verified_assets(release):
 
 
 def get_github_latest_release():
-    g = Github()
-    repo = g.get_repo(GITHUB_REPO)
-    release = repo.get_latest_release()
-    if not release:
-        print("No releases found.")
-        return
-
-    print(f"Latest release tag is: {release.tag_name}")
-    print(f"Latest release info is: {release.body}")
+    # The public releases endpoint needs neither PyGithub nor GitHub credentials.
+    response = requests.get(
+        f"https://api.github.com/repos/{GITHUB_REPO}/releases/latest", timeout=30
+    )
+    response.raise_for_status()
+    release = response.json()
+    tag = release["tag_name"]
+    print(f"Latest release tag is: {tag}")
     files = download_verified_assets(release)
-    sync_to_atomgit(release.tag_name, release.body, files)
+    sync_to_atomgit(tag, release["body"], files)
 
 
 def sync_to_atomgit(tag, body, files):
@@ -79,14 +80,11 @@ def sync_to_atomgit(tag, body, files):
             )
             time.sleep(30)
         except requests.exceptions.RequestException as err:
-            print(f"Create release failed: {err}")
-            if release_resp is not None:
-                print(f"Response: {release_resp.text}")
+            print(f"Create release failed: {type(err).__name__}")
             break
 
     if release_resp is None or release_resp.status_code not in (200, 201):
-        print("Failed to create release on AtomGit, aborting.")
-        return
+        raise SystemExit("Failed to create release on AtomGit, aborting.")
 
     print(f"Created release {tag} on AtomGit")
 
@@ -121,18 +119,19 @@ def upload_asset(access_token, tag, file_path):
                     obs_url, headers=obs_headers, data=f, timeout=120
                 )
 
-            if put_resp.text.strip() == "success" or put_resp.status_code in (200, 201):
+            if put_resp.status_code in (200, 201, 204):
                 print(f"Uploaded {file_name}")
                 return
             else:
                 print(
-                    f"Upload {file_name} failed: {put_resp.status_code} {put_resp.text}"
+                    f"Upload {file_name} failed: HTTP {put_resp.status_code}"
                 )
         except requests.exceptions.RequestException as err:
-            print(f"Upload {file_name} attempt {attempt + 1} failed: {err}")
+            # Request errors and server bodies can include the complete signed URL.
+            print(f"Upload {file_name} attempt {attempt + 1} failed: {type(err).__name__}")
             time.sleep(10)
 
-    print(f"Failed to upload {file_name} after 3 attempts")
+    raise SystemExit(f"Failed to upload {file_name} after 3 attempts")
 
 
 def get_abs_path(path):
@@ -164,6 +163,8 @@ def verify_checksum(checksum_file):
 
     for line in lines:
         checksum, file = line.strip().split()
+        if os.path.basename(file) != file:
+            return False
         abs_path = get_abs_path(file)
         if not os.path.exists(abs_path):
             print(f"{file}: FAIL (not downloaded)")
@@ -179,4 +180,9 @@ def verify_checksum(checksum_file):
 
 
 if __name__ == "__main__":
-    get_github_latest_release()
+    with tempfile.TemporaryDirectory() as workdir:
+        os.chdir(workdir)
+        try:
+            get_github_latest_release()
+        except requests.exceptions.RequestException as err:
+            raise SystemExit(type(err).__name__) from None

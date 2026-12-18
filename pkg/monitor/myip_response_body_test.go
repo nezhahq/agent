@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"sync/atomic"
 	"testing"
 )
@@ -41,6 +42,27 @@ func TestFetchIP_ClosesBodyWhenReadFails(t *testing.T) {
 	}
 	if !closed.Load() {
 		t.Fatal("response body was not closed after the read failed")
+	}
+}
+
+type upgradedGeoIPBody struct {
+	read, closed bool
+}
+
+func (b *upgradedGeoIPBody) Read([]byte) (int, error) { b.read = true; return 0, io.EOF }
+func (b *upgradedGeoIPBody) Close() error             { b.closed = true; return nil }
+
+func TestFetchIPClosesUpgradeWithoutReadingAndUsesNextEndpoint(t *testing.T) {
+	body := &upgradedGeoIPBody{}
+	useGeoIPTransport(t, geoIPRoundTripper(func(req *http.Request) (*http.Response, error) {
+		if req.URL.Path == "/upgrade" {
+			return &http.Response{StatusCode: http.StatusSwitchingProtocols, Body: body}, nil
+		}
+		return &http.Response{StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader("192.0.2.7"))}, nil
+	}))
+	got := fetchIP([]string{"https://geoip.example/upgrade", "https://geoip.example/plain"}, false)
+	if got != "192.0.2.7" || body.read || !body.closed {
+		t.Fatalf("fallback IP = %q, upgrade read = %v, closed = %v", got, body.read, body.closed)
 	}
 }
 

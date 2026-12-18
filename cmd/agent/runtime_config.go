@@ -19,9 +19,11 @@ func publishRuntimeConfig(cfg model.AgentConfig) *model.AgentConfig {
 }
 
 func applyCommittedRuntimeConfig(cfg model.AgentConfig, notify func()) *model.AgentConfig {
+	geoReportMu.Lock()
 	snapshot := publishRuntimeConfig(cfg)
-	agentConfig = snapshot.Clone()
 	geoipReported = false
+	geoReportMu.Unlock()
+	agentConfig = snapshot.Clone()
 	logger.SetEnable(snapshot.Debug)
 	notify()
 	return snapshot
