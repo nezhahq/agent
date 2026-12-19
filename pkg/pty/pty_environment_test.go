@@ -10,13 +10,20 @@ import (
 func TestTerminalEnvironmentOverridesCapabilitiesWithoutDuplicates(t *testing.T) {
 	environment := terminalEnvironment([]string{
 		"PATH=/usr/bin",
+		"NZ_CLIENT_SECRET=test-only",
+		"NZ_client_secret=test-only",
+		"NZ_USER_LABEL=production",
 		"TERM=dumb",
 		"COLORTERM=old",
 		"TERM_PROGRAM=old",
 		"LANG=en_US.UTF-8",
 	})
 
+	if slices.Contains(environment, "NZ_CLIENT_SECRET=test-only") || slices.Contains(environment, "NZ_client_secret=test-only") {
+		t.Fatal("agent credentials must not be inherited by a shell")
+	}
 	for _, expected := range []string{
+		"NZ_USER_LABEL=production",
 		"PATH=/usr/bin",
 		"LANG=en_US.UTF-8",
 		"TERM=xterm-256color",

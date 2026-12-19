@@ -83,9 +83,8 @@ func serializedKeepAlive(ctx context.Context, sender *serialIOStreamSender, inte
 // agent 任何分支失败都先发 NZTE 再关流，dashboard 据此把错误返回给调用方。
 
 const (
-	mcpFsTransferChunk      = 1 * 1024 * 1024 // 1MiB；与 fm.bufPool 同序，方便复用调试经验
-	mcpFsTransferIOTimeout  = 5 * time.Minute // agent 单边阻塞最大时长（防止挂死）
-	mcpFsTransferTempPrefix = ".mcp-xfer-"
+	mcpFsTransferChunk     = 1 * 1024 * 1024 // 1MiB；与 fm.bufPool 同序，方便复用调试经验
+	mcpFsTransferIOTimeout = 5 * time.Minute // agent 单边阻塞最大时长（防止挂死）
 )
 
 // decideFsTransferEarlyError 把 fs.transfer 的 pre-IOStream 决策做成纯函数，
@@ -133,7 +132,7 @@ func handleFsTransferTaskWithConfig(parent context.Context, gates taskFeatureGat
 	// 不 defer cancel() — cancel 发 RST_STREAM 终止 stream，
 	// 可能抢在 CloseSend 之前到达，dashboard 丢数据。
 
-	stream, err := client.IOStream(ctx)
+	stream, err := streamClient(ctx).IOStream(ctx)
 	if err != nil {
 		cancel()
 		printf("FsTransfer IOStream 拨号失败: %v", err)
@@ -190,6 +189,8 @@ type streamWithSerialSender struct {
 	stream pb.NezhaService_IOStreamClient
 	sender ioStreamSender
 }
+
+func (s streamWithSerialSender) Context() context.Context { return s.stream.Context() }
 
 func (s streamWithSerialSender) Send(d *pb.IOStreamData) error {
 	return s.sender.Send(d)

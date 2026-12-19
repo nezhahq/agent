@@ -76,6 +76,9 @@ func TestTask_ConcurrentSendUsesProvidedSenderForListAndDownload(t *testing.T) {
 
 	// Then
 	frames := sender.snapshot()
+	if len(frames) != 3 || !bytes.HasPrefix(frames[0], []byte("NZTD")) || !bytes.Equal(frames[1], downloadBody) || !bytes.HasPrefix(frames[2], []byte("NZFN")) {
+		t.Fatalf("response order: %q", frames)
+	}
 	var header, chunk, list bool
 	for _, frame := range frames {
 		switch {

@@ -1,13 +1,12 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"hash"
 	"io"
-	"os"
-	"path/filepath"
 
 	"github.com/nezhahq/agent/model"
 )
@@ -26,115 +25,43 @@ func fsTransferUpload(stream fsTransferStream, req *model.FsTransferRequest) {
 		sendXferErr(stream, "size out of range: must be 0..100MiB")
 		return
 	}
-	if req.IfMatchSHA256 != "" {
-		unlockPre := fsPathMu.lock(clean)
-		matchErr := checkIfMatchSHA256(clean, req.IfMatchSHA256)
-		unlockPre()
-		if matchErr != "" {
-			sendXferErr(stream, matchErr)
-			return
-		}
+	var digest string
+	var headerErr error
+	ctx := context.Background()
+	if contextual, ok := stream.(interface{ Context() context.Context }); ok {
+		ctx = contextual.Context()
 	}
-	if req.CreateDirs {
-		if mkdirErr := os.MkdirAll(filepath.Dir(clean), 0o755); mkdirErr != nil {
-			sendXferErr(stream, fsErrMsg(mkdirErr))
-			return
+	err = writeMCPFile(ctx, clean, req.Mode, req.IfMatchSHA256, req.CreateDirs, func(writer io.Writer) error {
+		headerErr = sendXferFixedHeader(stream, model.MCPFsXferMagicUploadHdr, uint64(req.Size), nil)
+		if headerErr != nil {
+			return headerErr
 		}
-	}
-	mode, replacedFile, modeErr := resolveReplacementMode(clean, req.Mode)
-	if modeErr != nil {
-		sendXferErr(stream, "invalid mode: "+modeErr.Error())
+		recv := func() ([]byte, error) {
+			data, err := stream.Recv()
+			if err != nil {
+				return nil, err
+			}
+			return data.GetData(), nil
+		}
+		h := sha256.New()
+		if _, err := receiveUploadBody(recv, writer, h, req.Size); err != nil {
+			return err
+		}
+		digest = hex.EncodeToString(h.Sum(nil))
+		if req.ExpectedSHA256 != "" && digest != req.ExpectedSHA256 {
+			return errUploadDigestMismatch
+		}
+		return nil
+	})
+	if headerErr != nil {
+		printf("FsTransfer 上传准备帧发送失败: %v", headerErr)
 		return
 	}
-	tmp, err := os.CreateTemp(filepath.Dir(clean), mcpFsTransferTempPrefix+"*")
 	if err != nil {
-		sendXferErr(stream, fsErrMsg(err))
+		sendXferErr(stream, writeTargetError(err))
 		return
 	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if sendErr := sendXferFixedHeader(stream, model.MCPFsXferMagicUploadHdr, uint64(req.Size), nil); sendErr != nil {
-		_ = tmp.Close()
-		cleanup()
-		printf("FsTransfer 上传准备帧发送失败: %v", sendErr)
-		return
-	}
-	h := sha256.New()
-	recv := func() ([]byte, error) {
-		data, recvErr := stream.Recv()
-		if recvErr != nil {
-			return nil, recvErr
-		}
-		return data.GetData(), nil
-	}
-	if _, bodyErr := receiveUploadBody(recv, tmp, h, req.Size); bodyErr != nil {
-		_ = tmp.Close()
-		cleanup()
-		sendXferErr(stream, fsErrMsg(bodyErr))
-		return
-	}
-	if expected := req.ExpectedSHA256; expected != "" {
-		if got := hex.EncodeToString(h.Sum(nil)); got != expected {
-			_ = tmp.Close()
-			cleanup()
-			sendXferErr(stream, "sha256 mismatch")
-			return
-		}
-	}
-	keepReplacedFileOwner(tmp, replacedFile)
-	if chmodErr := tmp.Chmod(mode); chmodErr != nil {
-		_ = tmp.Close()
-		cleanup()
-		sendXferErr(stream, fsErrMsg(chmodErr))
-		return
-	}
-	if syncErr := tmp.Sync(); syncErr != nil {
-		_ = tmp.Close()
-		cleanup()
-		sendXferErr(stream, fsErrMsg(syncErr))
-		return
-	}
-	if closeErr := tmp.Close(); closeErr != nil {
-		cleanup()
-		sendXferErr(stream, fsErrMsg(closeErr))
-		return
-	}
-	unlockRename := fsPathMu.lock(clean)
-	if req.IfMatchSHA256 != "" {
-		if matchErr := checkIfMatchSHA256(clean, req.IfMatchSHA256); matchErr != "" {
-			unlockRename()
-			cleanup()
-			sendXferErr(stream, matchErr)
-			return
-		}
-	}
-	if renameErr := os.Rename(tmpName, clean); renameErr != nil {
-		unlockRename()
-		cleanup()
-		sendXferErr(stream, fsErrMsg(renameErr))
-		return
-	}
-	syncErr := fsyncDir(filepath.Dir(clean))
-	unlockRename()
-	if syncErr != nil {
-		sendXferErr(stream, fsErrMsg(syncErr))
-		return
-	}
-	_ = sendXferOK(stream, hex.EncodeToString(h.Sum(nil)), req.Size)
-}
-
-func checkIfMatchSHA256(clean, want string) string {
-	cur, err := sha256OfFile(clean)
-	if err != nil {
-		if errors.Is(err, os.ErrNotExist) {
-			return "if_match precondition failed: file does not exist"
-		}
-		return fsErrMsg(err)
-	}
-	if cur != want {
-		return "if_match precondition failed: sha256 mismatch"
-	}
-	return ""
+	_ = sendXferOK(stream, digest, req.Size)
 }
 
 func enforceUploadOversend(payload []byte, remaining int64) ([]byte, error) {
@@ -168,17 +95,4 @@ func receiveUploadBody(recv func() ([]byte, error), writer io.Writer, digest has
 		remaining -= int64(len(payload))
 	}
 	return written, nil
-}
-
-func sha256OfFile(path string) (string, error) {
-	file, err := openRegularNoFollow(path)
-	if err != nil {
-		return "", err
-	}
-	defer file.Close()
-	digest := sha256.New()
-	if _, err := io.Copy(digest, file); err != nil {
-		return "", err
-	}
-	return hex.EncodeToString(digest.Sum(nil)), nil
 }

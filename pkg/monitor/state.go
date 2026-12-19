@@ -98,12 +98,12 @@ func getDiskUsed(config *model.AgentConfig) uint64 {
 		allowlist = config.HardDrivePartitionAllowlist
 	}
 	ctx := context.WithValue(context.Background(), disk.DiskKey, allowlist)
-	used, _ := diskStateProbe(ctx)
+	used, _ := boundedProbe(ctx, &diskStateBusy, 2*time.Second, diskStateProbe)
 	return used
 }
 
 func getConns() (tcpConnCount, udpConnCount uint64) {
-	connectionState, err := connStateProbe(context.Background())
+	connectionState, err := boundedProbe(context.Background(), &connBusy, 2*time.Second, connStateProbe)
 	if err != nil || len(connectionState) < 2 {
 		return 0, 0
 	}

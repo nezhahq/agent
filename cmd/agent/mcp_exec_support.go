@@ -3,19 +3,27 @@ package main
 import (
 	"bytes"
 	"os"
+	"runtime"
 	"strings"
 )
 
 var mcpExecEnvAllowlist = []string{
 	"PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ", "TERM",
 	"SystemRoot", "windir", "TEMP", "TMP", "PATHEXT", "ComSpec",
-	"USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SystemDrive", "ProgramFiles",
+	"USERPROFILE", "HOMEDRIVE", "HOMEPATH", "SystemDrive", "ProgramFiles", "ProgramData",
 }
 
 func mcpExecEnv(extra map[string]string) []string {
+	// The Windows environment is case-insensitive (notably Path).
+	normalize := func(key string) string {
+		if runtime.GOOS == "windows" {
+			return strings.ToUpper(key)
+		}
+		return key
+	}
 	allowed := make(map[string]struct{}, len(mcpExecEnvAllowlist))
 	for _, key := range mcpExecEnvAllowlist {
-		allowed[key] = struct{}{}
+		allowed[normalize(key)] = struct{}{}
 	}
 	env := make([]string, 0, len(mcpExecEnvAllowlist)+len(extra))
 	for _, entry := range os.Environ() {
@@ -23,7 +31,7 @@ func mcpExecEnv(extra map[string]string) []string {
 		if equals <= 0 {
 			continue
 		}
-		if _, ok := allowed[entry[:equals]]; ok {
+		if _, ok := allowed[normalize(entry[:equals])]; ok {
 			env = append(env, entry)
 		}
 	}

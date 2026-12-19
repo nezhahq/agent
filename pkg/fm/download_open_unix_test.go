@@ -10,7 +10,7 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-func TestOpenDownloadFile_FIFOWithoutWriterReturnsClosableHandle(t *testing.T) {
+func TestOpenDownloadFile_RejectsFIFOWithoutWriter(t *testing.T) {
 	// Given
 	path := filepath.Join(t.TempDir(), "open.fifo")
 	if err := unix.Mkfifo(path, 0o600); err != nil {
@@ -21,11 +21,12 @@ func TestOpenDownloadFile_FIFOWithoutWriterReturnsClosableHandle(t *testing.T) {
 	file, err := openDownloadFile(path)
 
 	// Then
-	if err != nil {
-		t.Fatalf("open FIFO without writer: %v", err)
+	if err == nil {
+		file.Close()
+		t.Fatal("opened a non-regular file")
 	}
-	if err := file.Close(); err != nil {
-		t.Fatalf("close FIFO handle: %v", err)
+	if file != nil {
+		t.Fatal("returned a handle on error")
 	}
 }
 

@@ -39,6 +39,9 @@ type Task struct {
 	// framed 为 true 表示本会话已协商成带帧头的协议（版本 2）。
 	framed atomic.Bool
 
+	// Neither protocol has request IDs. Own the entire response, including
+	// upload body consumption, before starting a download producer.
+	responseMu sync.Mutex
 	producerMu sync.Mutex
 	accepting  bool
 	producers  sync.WaitGroup
@@ -95,6 +98,8 @@ func NewFMClient(dependencies Dependencies) *Task {
 func (t *Task) DoTask(data *pb.IOStreamData) error {
 	command, err := t.parseCommand(data.GetData())
 	if err != nil {
+		t.responseMu.Lock()
+		defer t.responseMu.Unlock()
 		return t.sendInvalidData()
 	}
 
@@ -102,6 +107,16 @@ func (t *Task) DoTask(data *pb.IOStreamData) error {
 }
 
 func (t *Task) dispatchParsedCommand(command parsedCommand) error {
+	if command.operation > commandHello {
+		return nil
+	}
+	if command.operation != commandDownload {
+		t.responseMu.Lock()
+		defer t.responseMu.Unlock()
+		if err := context.Cause(t.context); err != nil {
+			return err
+		}
+	}
 	switch command.operation {
 	case commandList:
 		return t.listDir(command.path)
@@ -158,9 +173,11 @@ func (t *Task) sendInvalidData() error {
 }
 
 func (t *Task) startDownload(path string) bool {
+	t.responseMu.Lock()
 	t.producerMu.Lock()
-	if !t.accepting {
+	if !t.accepting || t.context.Err() != nil {
 		t.producerMu.Unlock()
+		t.responseMu.Unlock()
 		return false
 	}
 	t.producers.Add(1)
@@ -171,6 +188,7 @@ func (t *Task) startDownload(path string) bool {
 		defer func() {
 			active := t.active.Add(-1)
 			observeProducerCount(t.context, active)
+			t.responseMu.Unlock()
 			t.producers.Done()
 		}()
 		_ = t.download(path)

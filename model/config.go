@@ -1,15 +1,19 @@
 package model
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
+	"net"
 	"net/url"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
-	"sync"
 
 	"github.com/hashicorp/go-uuid"
 	"github.com/knadh/koanf/providers/env"
@@ -65,15 +69,25 @@ func (c AgentConfig) Clone() AgentConfig {
 func (c *AgentConfig) Read(path string) error {
 	c.k = koanf.New("")
 	c.filePath = path
-	saveOnce := sync.OnceValue(c.Save)
-
-	if _, err := os.Stat(path); err == nil {
-		err = c.k.Load(file.Provider(path), new(kubeyaml))
-		if err != nil {
+	needsSave := false
+	if info, err := os.Stat(path); err == nil {
+		if !info.Mode().IsRegular() {
+			return errors.New("config must be a regular file")
+		}
+		// An older installation can have a readable secret even without a reload.
+		// Do not prevent startup on a read-only volume that cannot be tightened.
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0077 != 0 {
+			if err := os.Chmod(path, info.Mode().Perm()&0600); err != nil {
+				fmt.Fprintln(os.Stderr, "warning: config permissions could not be restricted")
+			}
+		}
+		if err = c.k.Load(file.Provider(path), new(kubeyaml)); err != nil {
 			return err
 		}
+	} else if errors.Is(err, os.ErrNotExist) {
+		needsSave = true
 	} else {
-		defer saveOnce()
+		return err
 	}
 
 	err := c.k.Load(env.Provider("NZ_", "", func(s string) string {
@@ -91,35 +105,96 @@ func (c *AgentConfig) Read(path string) error {
 	if c.UUID == "" {
 		if uuid, err := uuid.GenerateUUID(); err == nil {
 			c.UUID = uuid
-			defer saveOnce()
+			needsSave = true
 		} else {
 			return fmt.Errorf("generate UUID failed: %v", err)
 		}
 	}
 
-	return ValidateConfig(c, false)
+	if err := ValidateConfig(c, false); err != nil {
+		return err
+	}
+	if needsSave {
+		return c.Save()
+	}
+	return nil
+}
+
+// A YAML encoder can emit scalars that decode to a different type. Verify the
+// persisted form before acknowledging an edit or replacing a working config.
+func (c *AgentConfig) encodeConfig() ([]byte, error) {
+	data, err := yaml.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	var restored AgentConfig
+	if err := yaml.Unmarshal(data, &restored); err != nil {
+		return nil, errors.New("configuration cannot be reloaded from YAML")
+	}
+	before, err := json.Marshal(c)
+	if err != nil {
+		return nil, err
+	}
+	after, err := json.Marshal(&restored)
+	if err != nil || !bytes.Equal(before, after) {
+		return nil, errors.New("configuration loses values in YAML")
+	}
+	return data, nil
 }
 
 func (c *AgentConfig) Save() error {
-	data, err := yaml.Marshal(c)
+	data, err := c.encodeConfig()
 	if err != nil {
 		return err
 	}
-
-	dir := filepath.Dir(c.filePath)
+	path := c.filePath
+	if path == "" {
+		return errors.New("missing config path")
+	}
+	// Preserve a deliberately linked config instead of replacing the link.
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		path, err = filepath.EvalSymlinks(path)
+		if err != nil {
+			return err
+		}
+	}
+	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0750); err != nil {
 		return err
 	}
 
-	if err := os.WriteFile(c.filePath, data, 0600); err != nil {
+	// Never truncate the current configuration. A failed write or flush must
+	// leave the previous credentials usable, including through existing FDs.
+	file, err := os.CreateTemp(dir, ".nezha-config-*")
+	if err != nil {
 		return err
 	}
-	// os.WriteFile only applies the perm argument on CREATE; an existing
-	// 0644 file keeps its permissions even though we asked for 0600.
-	// Explicit Chmod tightens it so the new client_secret never sits in a
-	// world-readable file (a same-host attacker could otherwise read it
-	// and impersonate the agent against the dashboard).
-	return os.Chmod(c.filePath, 0600)
+	name := file.Name()
+	defer func() {
+		if name != "" {
+			_ = os.Remove(name)
+		}
+	}()
+	if _, err = file.Write(data); err == nil {
+		err = file.Sync()
+	}
+	if closeErr := file.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		return err
+	}
+	if err = os.Rename(name, path); err != nil {
+		return err
+	}
+	name = ""
+	if runtime.GOOS != "windows" {
+		if parent, err := os.Open(dir); err == nil {
+			_ = parent.Sync()
+			_ = parent.Close()
+		}
+	}
+	return nil
 }
 
 func ValidateConfig(c *AgentConfig, isRemoteEdit bool) error {
@@ -147,8 +222,7 @@ func ValidateConfig(c *AgentConfig, isRemoteEdit bool) error {
 	// 远程下发的配置同样要检查连接三要素。调用方是把下发内容叠加在当前配置上再来校验的，
 	// 没带的字段保持原值，所以这里只会拦下“显式把它们改成空或非法值”的推送——
 	// 这种配置一旦落盘，agent 就再也连不回面板，也没法再远程改回来。
-	// isRemoteEdit 目前不再影响校验，参数保留是为了不改调用方。
-	_ = isRemoteEdit
+
 	if c.Server == "" {
 		return errors.New("server address should not be empty")
 	}
@@ -160,8 +234,55 @@ func ValidateConfig(c *AgentConfig, isRemoteEdit bool) error {
 	if _, err := uuid.ParseUUID(c.UUID); err != nil {
 		return err
 	}
-
+	if isRemoteEdit {
+		server := c.Server
+		if target, err := url.Parse(server); err == nil && strings.Contains(server, "://") {
+			switch target.Scheme {
+			case "dns", "passthrough":
+				server = strings.TrimPrefix(target.Path, "/")
+			case "unix", "unix-abstract":
+				if target.Path != "" {
+					server = ""
+				}
+			default:
+				return errors.New("unsupported dashboard resolver")
+			}
+		}
+		if server != "" && !validEndpoint(server) || server == "" && !strings.HasPrefix(c.Server, "unix") {
+			return errors.New("dashboard requires host and port")
+		}
+		for _, endpoint := range c.DNS {
+			if !validEndpoint(endpoint) {
+				return errors.New("DNS requires host and port")
+			}
+		}
+		_, err := c.encodeConfig()
+		return err
+	}
 	return nil
+}
+
+// ConnectionSurvivesRestart replays precisely the same environment precedence
+// as Read, but never logs either version of a credential.
+func (c AgentConfig) ConnectionSurvivesRestart() bool {
+	config := koanf.New("")
+	if err := config.Load(env.Provider("NZ_", "", func(key string) string { return strings.ToLower(strings.TrimPrefix(key, "NZ_")) }), nil); err != nil {
+		return false
+	}
+	restored := c.Clone()
+	if err := config.Unmarshal("", &restored); err != nil {
+		return false
+	}
+	return c.Server == restored.Server && c.UUID == restored.UUID && c.ClientSecret == restored.ClientSecret && c.TLS == restored.TLS && c.InsecureTLS == restored.InsecureTLS
+}
+
+func validEndpoint(address string) bool {
+	host, port, err := net.SplitHostPort(address)
+	if err != nil || host == "" || strings.ContainsAny(host, " /\t\r\n") {
+		return false
+	}
+	n, err := strconv.ParseUint(port, 10, 16)
+	return err == nil && n > 0
 }
 
 type kubeyaml struct{}

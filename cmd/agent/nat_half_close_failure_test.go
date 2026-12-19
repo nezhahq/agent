@@ -52,7 +52,7 @@ func TestNATSendFailure_TailFailureSkipsLegacyErrorFrame(t *testing.T) {
 
 func TestNATSendFailure_LegacyErrorFailureDoesNotRetryFrame(t *testing.T) {
 	local, peer := net.Pipe()
-	readErr := errors.New("legacy error send fails")
+	readErr := io.EOF
 	conn := newNATObservedConn(&natScriptedReadConn{Conn: local, payload: []byte("tail"), err: readErr})
 	t.Cleanup(func() { _ = peer.Close() })
 	sendErr := errors.New("error frame send failed")

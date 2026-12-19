@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"io"
 	"net"
+	"strings"
 	"time"
 
 	"github.com/nezhahq/agent/model"
@@ -48,7 +50,7 @@ func newNATHandler() natHandler {
 	dialer := &net.Dialer{}
 	return natHandler{
 		openStream: func(ctx context.Context) (pb.NezhaService_IOStreamClient, error) {
-			return client.IOStream(ctx)
+			return streamClient(ctx).IOStream(ctx)
 		},
 		dial:                  dialer.DialContext,
 		startKeepalive:        (*ioStreamWriteOwner).StartKeepalive,
@@ -95,7 +97,14 @@ func (h natHandler) run(parent context.Context, gates taskFeatureGates, task *pb
 		return
 	}
 
-	conn, err := h.dial(streamContext, "tcp", nat.Host)
+	// Never delegate localhost to a public DNS resolver. Leave explicit IPs
+	// and custom hostnames alone, including IPv6 literals.
+	if host, port, err := net.SplitHostPort(nat.Host); err == nil && strings.EqualFold(strings.TrimSuffix(host, "."), "localhost") {
+		nat.Host = net.JoinHostPort("127.0.0.1", port)
+	}
+	dialContext, cancelDial := context.WithTimeout(streamContext, 10*time.Second)
+	conn, err := h.dial(dialContext, "tcp", nat.Host)
+	cancelDial()
 	if err != nil {
 		shutdownResult := h.shutdownOwner(parent, owner, err)
 		println("NAT exit", nat.StreamID, nil, shutdownResult.Err)
@@ -137,6 +146,9 @@ func (h natHandler) run(parent context.Context, gates taskFeatureGates, task *pb
 		}
 	case cause = <-session.receiverDone:
 		receiverJoined = true
+	case <-stream.Context().Done():
+		// Recv may currently be blocked in a backend Write, not in gRPC.
+		cause = context.Cause(stream.Context())
 	case <-parent.Done():
 		cause = context.Cause(parent)
 	}
@@ -152,6 +164,8 @@ func (h natHandler) waitAfterLocalReadEnded(parent context.Context, session *nat
 		return cause, true
 	case <-parent.Done():
 		return context.Cause(parent), false
+	case <-session.stream.Context().Done():
+		return context.Cause(session.stream.Context()), false
 	case <-drain:
 		return errNATHalfCloseDrainTimeout, false
 	}
@@ -179,6 +193,10 @@ func (s *natSession) receiveRemoteOutput() error {
 		}
 		payload := remoteData.GetData()
 		for written := 0; written < len(payload); {
+			// Limit stalled writes, not idle sessions or healthy long transfers.
+			if err := s.conn.SetWriteDeadline(time.Now().Add(time.Minute)); err != nil {
+				return err
+			}
 			count, writeErr := s.conn.Write(payload[written:])
 			written += count
 			if writeErr != nil {
@@ -207,6 +225,10 @@ func (s *natSession) shutdown(
 	receiverJoined bool,
 ) (error, ioStreamWriteShutdownResult) {
 	s.cancelReader(cause)
+	if tcp, ok := s.conn.(*net.TCPConn); ok && !errors.Is(cause, io.EOF) && cause != nil {
+		// A failed stream is not a successful end of the backend request.
+		_ = tcp.SetLinger(0)
+	}
 	connErr := s.conn.Close()
 	graceContext, cancelGrace := context.WithTimeout(context.WithoutCancel(s.parent), s.shutdownTimeout)
 	defer cancelGrace()

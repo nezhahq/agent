@@ -52,12 +52,14 @@ func TestFsPathMu_SamePathSerializes(t *testing.T) {
 }
 
 func TestFsPathMu_DifferentPathsAreParallel(t *testing.T) {
-	unlock1 := fsPathMu.lock("/tmp/m4-a")
+	// A randomized stripe hash can legitimately collide for any fixed pair.
+	first, second := pathsInDistinctStripes(t, fsPathMu)
+	unlock1 := fsPathMu.lock(first)
 	defer unlock1()
 
 	done := make(chan struct{})
 	go func() {
-		unlock2 := fsPathMu.lock("/tmp/m4-b")
+		unlock2 := fsPathMu.lock(second)
 		defer unlock2()
 		close(done)
 	}()

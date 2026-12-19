@@ -28,7 +28,7 @@ var fmHandlerForTask = newFMHandler
 func newFMHandler() fmHandler {
 	return fmHandler{
 		openStream: func(ctx context.Context) (pb.NezhaService_IOStreamClient, error) {
-			return client.IOStream(ctx)
+			return streamClient(ctx).IOStream(ctx)
 		},
 		newTask:           fm.NewFMClient,
 		startKeepalive:    (*ioStreamWriteOwner).StartKeepalive,

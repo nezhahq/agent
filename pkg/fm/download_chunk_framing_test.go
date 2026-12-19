@@ -251,14 +251,13 @@ func TestTask_DownloadOfAGrowingFileStopsAtTheDeclaredSize(t *testing.T) {
 func TestTask_DownloadOfATruncatedFileEndsWithAnError(t *testing.T) {
 	frames := downloadWithReportedSize(t, []byte("1234"), 10)
 
-	if len(frames) != 3 {
-		t.Fatalf("sent %d frames, want the header, the available content and an error", len(frames))
+	if len(frames) != 2 || !bytes.Equal(frames[1], []byte("NERRfile changed during download: sent 0 of 10 bytes")) {
+		t.Fatalf("partial legacy chunk escaped: %q", frames)
 	}
-	if string(frames[1]) != "1234" {
-		t.Fatalf("content = %q, want the 4 bytes that exist", frames[1])
-	}
-	wantError := append(append([]byte(nil), errorIdentifier...), "file changed during download: sent 4 of 10 bytes"...)
-	if !bytes.Equal(frames[2], wantError) {
-		t.Fatalf("last frame = %q, want %q", frames[2], wantError)
+	for size := int64(5); size < 100; size++ {
+		frames = downloadWithReportedSize(t, []byte("1234"), size)
+		if len(frames) != 2 || !bytes.HasPrefix(frames[1], errorIdentifier) || int64(len(frames[1])) == size {
+			t.Fatalf("ambiguous final frame for %d bytes: %q", size, frames)
+		}
 	}
 }

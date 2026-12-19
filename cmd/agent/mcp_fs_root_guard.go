@@ -123,6 +123,10 @@ func hasWindowsADSSuffix(p string) bool {
 		return false
 	}
 	rest := p
+	// Windows also accepts the native NT namespace, including mixed separators.
+	if len(rest) >= 4 && isPathSep(rest[0]) && rest[1:3] == "??" && isPathSep(rest[3]) {
+		rest = `\\?\` + strings.ReplaceAll(rest[4:], "/", `\`)
+	}
 	// Strip extended-path prefix `\\?\` once so the volume scan below
 	// can examine the underlying drive / UNC form uniformly.
 	if strings.HasPrefix(rest, `\\?\`) {

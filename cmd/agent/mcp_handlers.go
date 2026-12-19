@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/hex"
@@ -12,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"syscall"
+	"unicode/utf8"
 
 	"github.com/nezhahq/agent/model"
 	pb "github.com/nezhahq/agent/proto"
@@ -31,6 +33,11 @@ func mcpReply(result *pb.TaskResult, payload any) {
 		result.Successful = false
 		result.Data = `{"error":"agent: failed to marshal result"}`
 		return
+	}
+	// JSON escaping can multiply the byte count even for bounded reads and
+	// exec output. Leave space for the TaskResult envelope in a 4 MiB RPC.
+	if len(b) > (4<<20)-1024 {
+		b = []byte(`{"error":"encoded result too large; request a smaller range or output limit"}`)
 	}
 	result.Successful = true
 	result.Data = string(b)
@@ -60,6 +67,11 @@ func resolveFsPath(p string) (string, error) {
 	if p == "" {
 		return "", errors.New("path required")
 	}
+	// Bound work before cleaning and walking missing ancestors, including on
+	// platforms supporting extended-length paths.
+	if len(p) > 32767 || strings.Count(p, "/")+strings.Count(p, `\`) > 1024 {
+		return "", errors.New("path exceeds supported length or depth")
+	}
 	if hasWindowsADSSuffix(p) {
 		return "", errors.New("alternate data stream (ADS) paths are not supported")
 	}
@@ -86,7 +98,7 @@ func fileTypeOf(mode os.FileMode) string {
 	}
 }
 
-func makeEntry(name string, info os.FileInfo, parent string) model.FsEntry {
+func makeEntry(name string, info os.FileInfo, parent *os.Root) model.FsEntry {
 	e := model.FsEntry{
 		Name:        name,
 		Type:        fileTypeOf(info.Mode()),
@@ -96,8 +108,7 @@ func makeEntry(name string, info os.FileInfo, parent string) model.FsEntry {
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		e.IsSymlink = true
-		full := filepath.Join(parent, name)
-		if tgt, err := os.Readlink(full); err == nil {
+		if tgt, err := parent.Readlink(name); err == nil {
 			e.LinkTarget = tgt
 		}
 	}
@@ -107,6 +118,10 @@ func makeEntry(name string, info os.FileInfo, parent string) model.FsEntry {
 // ---------- fs.list ----------
 
 func handleFsListTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
+	handleFsListWithContext(context.Background(), gates, task, result)
+}
+
+func handleFsListWithContext(ctx context.Context, gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
 	if gates.disableCommandExecute {
 		mcpReply(result, model.FsListResult{Error: "agent disabled file operations"})
 		return
@@ -125,7 +140,7 @@ func handleFsListTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *p
 	// a peer appears, and this task has no timeout — a FIFO target would pin
 	// the goroutine forever (remote DoS). Only directories are listable;
 	// reject everything else up front (mirrors fs.read's IsRegular guard).
-	li, err := os.Lstat(clean)
+	li, err := mcpPathInfo(clean)
 	if err != nil {
 		mcpReply(result, model.FsListResult{Error: fsErrMsg(err)})
 		return
@@ -134,10 +149,8 @@ func handleFsListTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *p
 		mcpReply(result, model.FsListResult{Error: "path is not a directory"})
 		return
 	}
-	// 流式读取目录而不是一次性 os.ReadDir(clean)：后者会在截断之前为整个目录
-	// 分配 []DirEntry，目录里几十万条 entry 时直接吃光 agent 内存。改成按
-	// 批 ReadDir(n) 读取，达到 mcpFsListMaxEntries 后仍继续计数（Total）但
-	// 不再保留切片，O(返回上限) 内存而非 O(目录大小)。
+	// Bound both the scan and encoded output. Total is a lower bound on a
+	// truncated scan, even when every entry is hidden.
 	//
 	// openDirNoFollow（非阻塞 + O_DIRECTORY + O_NOFOLLOW）取代 os.Open：消除
 	// Lstat 确认目录后、打开前目标被换成 FIFO/symlink 的 TOCTOU——否则只读
@@ -148,27 +161,49 @@ func handleFsListTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *p
 		return
 	}
 	defer dirf.Close()
+	root, err := mcpListingRoot(dirf)
+	if err != nil {
+		mcpReply(result, model.FsListResult{Error: fsErrMsg(err)})
+		return
+	}
+	defer root.Close()
 	const fsListReadDirBatch = 256
-	total := 0
+	total, scanned := 0, 0
+	remainingBytes := 3 << 20 // leave room for JSON metadata and RPC framing
 	truncated := false
 	out := make([]model.FsEntry, 0, mcpFsListMaxEntries)
 	for {
-		batch, readErr := dirf.ReadDir(fsListReadDirBatch)
-		for _, de := range batch {
-			name := de.Name()
+		if ctx.Err() != nil {
+			mcpReply(result, model.FsListResult{Error: "task cancelled"})
+			return
+		}
+		batch, readErr := dirf.Readdirnames(fsListReadDirBatch)
+		scanned += len(batch)
+		for _, name := range batch {
 			if !req.ShowHidden && strings.HasPrefix(name, ".") {
 				continue
 			}
 			total++
-			if len(out) >= mcpFsListMaxEntries {
+			if truncated || len(out) >= mcpFsListMaxEntries {
 				truncated = true
 				continue
 			}
-			info, err := de.Info()
+			info, err := root.Lstat(name)
 			if err != nil {
 				continue
 			}
-			out = append(out, makeEntry(name, info, clean))
+			entry := makeEntry(name, info, root)
+			encoded, err := json.Marshal(entry)
+			if err != nil || len(encoded)+1 > remainingBytes {
+				truncated = true
+				continue
+			}
+			remainingBytes -= len(encoded) + 1
+			out = append(out, entry)
+		}
+		if scanned >= 65536 && readErr == nil {
+			truncated = true
+			break
 		}
 		if readErr == io.EOF {
 			break
@@ -199,7 +234,7 @@ func handleFsReadTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *p
 		mcpReply(result, model.FsReadResult{Error: msg})
 		return
 	}
-	li, err := os.Lstat(clean)
+	li, err := mcpPathInfo(clean)
 	if err != nil {
 		_, msg := sanitizeFsError(err)
 		mcpReply(result, model.FsReadResult{Error: msg})
@@ -257,6 +292,12 @@ func handleFsReadTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *p
 	var encoded string
 	switch encoding {
 	case "utf8":
+		// JSON silently substitutes invalid sequences, so a later save would
+		// not preserve the bytes covered by the returned digest.
+		if !utf8.Valid(data) {
+			mcpReply(result, model.FsReadResult{Error: "invalid UTF-8 range; use base64 for binary or partial reads"})
+			return
+		}
 		encoded = string(data)
 	case "base64":
 		encoded = base64.StdEncoding.EncodeToString(data)
@@ -277,6 +318,9 @@ func handleFsReadTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *p
 // ---------- fs.write ----------
 
 func handleFsWriteTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
+	handleFsWriteWithContext(context.Background(), gates, task, result)
+}
+func handleFsWriteWithContext(ctx context.Context, gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
 	if gates.disableCommandExecute {
 		mcpReply(result, model.FsWriteResult{Error: "agent disabled file operations"})
 		return
@@ -295,13 +339,6 @@ func handleFsWriteTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *
 		mcpReply(result, model.FsWriteResult{Error: fsErrMsg(err)})
 		return
 	}
-
-	// Serialise in-process writers on this path so the if_match_sha256
-	// precondition check and the rename land atomically with respect to
-	// other MCP callers (cross-process writers still need a platform
-	// file lock — out of scope).
-	unlockPath := fsPathMu.lock(clean)
-	defer unlockPath()
 
 	encoding := req.Encoding
 	if encoding == "" {
@@ -327,98 +364,12 @@ func handleFsWriteTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *
 		return
 	}
 
-	// 乐观锁：if_match_sha256 必须等于当前文件 sha256 才允许写。
-	// 旧文件不存在且 if_match 非空 → 视为冲突。
-	if req.IfMatchSHA256 != "" {
-		li, lerr := os.Lstat(clean)
-		if lerr != nil {
-			if errors.Is(lerr, os.ErrNotExist) {
-				mcpReply(result, model.FsWriteResult{Error: "if_match precondition failed: file does not exist"})
-			} else {
-				mcpReply(result, model.FsWriteResult{Error: fsErrMsg(lerr)})
-			}
-			return
-		}
-		if !li.Mode().IsRegular() {
-			mcpReply(result, model.FsWriteResult{Error: "if_match precondition failed: target is not a regular file"})
-			return
-		}
-		curHash, herr := sha256OfFile(clean)
-		if herr != nil {
-			mcpReply(result, model.FsWriteResult{Error: fsErrMsg(herr)})
-			return
-		}
-		if curHash != req.IfMatchSHA256 {
-			mcpReply(result, model.FsWriteResult{Error: "if_match precondition failed: sha256 mismatch"})
-			return
-		}
-	}
-
-	if req.CreateDirs {
-		if err := os.MkdirAll(filepath.Dir(clean), 0o755); err != nil {
-			mcpReply(result, model.FsWriteResult{Error: fsErrMsg(err)})
-			return
-		}
-	}
-
-	mode, replacedFile, err := resolveReplacementMode(clean, req.Mode)
+	err = writeMCPFile(ctx, clean, req.Mode, req.IfMatchSHA256, req.CreateDirs, func(writer io.Writer) error {
+		_, err := writer.Write(data)
+		return err
+	})
 	if err != nil {
-		mcpReply(result, model.FsWriteResult{Error: "invalid mode: " + err.Error()})
-		return
-	}
-
-	tmp, err := os.CreateTemp(filepath.Dir(clean), ".mcp-write-*")
-	if err != nil {
-		mcpReply(result, model.FsWriteResult{Error: fsErrMsg(err)})
-		return
-	}
-	tmpName := tmp.Name()
-	cleanupTmp := func() { _ = os.Remove(tmpName) }
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		mcpReply(result, model.FsWriteResult{Error: fsErrMsg(err)})
-		return
-	}
-	keepReplacedFileOwner(tmp, replacedFile)
-	if err := tmp.Chmod(mode); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		mcpReply(result, model.FsWriteResult{Error: fsErrMsg(err)})
-		return
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		cleanupTmp()
-		mcpReply(result, model.FsWriteResult{Error: fsErrMsg(err)})
-		return
-	}
-	if err := tmp.Close(); err != nil {
-		cleanupTmp()
-		mcpReply(result, model.FsWriteResult{Error: fsErrMsg(err)})
-		return
-	}
-	if err := os.Rename(tmpName, clean); err != nil {
-		if errors.Is(err, syscall.EXDEV) {
-			if copyErr := copyFileFallback(tmpName, clean, mode); copyErr != nil {
-				cleanupTmp()
-				mcpReply(result, model.FsWriteResult{Error: fsErrMsg(copyErr)})
-				return
-			}
-			cleanupTmp()
-		} else {
-			cleanupTmp()
-			mcpReply(result, model.FsWriteResult{Error: fsErrMsg(err)})
-			return
-		}
-	}
-	// Flush the directory entry to stable storage before reporting OK so
-	// a crash can't lose the rename even though the file contents were
-	// fsynced.  POSIX guarantees data durability for fd.Sync but the
-	// directory entry the rename created lives elsewhere. A failure here
-	// means durability is not guaranteed, so it must be reported.
-	if syncErr := fsyncDir(filepath.Dir(clean)); syncErr != nil {
-		mcpReply(result, model.FsWriteResult{Error: fsErrMsg(syncErr)})
+		mcpReply(result, model.FsWriteResult{Error: writeTargetError(err)})
 		return
 	}
 	sum := sha256.Sum256(data)
@@ -428,35 +379,12 @@ func handleFsWriteTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *
 	})
 }
 
-// copyFileFallback 跨设备 rename 失败时的兜底：复制到目标位置后删除源。
-// 正常路径上 os.CreateTemp 已经把 tmp 放在目标同目录，理论上 EXDEV 不会
-// 触发；保留作为防御性实现。
-func copyFileFallback(src, dst string, mode os.FileMode) error {
-	in, err := os.Open(src)
-	if err != nil {
-		return err
-	}
-	defer in.Close()
-	out, err := os.OpenFile(dst, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, mode)
-	if err != nil {
-		return err
-	}
-	if _, err := io.Copy(out, in); err != nil {
-		_ = out.Close()
-		_ = os.Remove(dst)
-		return err
-	}
-	if err := out.Sync(); err != nil {
-		_ = out.Close()
-		_ = os.Remove(dst)
-		return err
-	}
-	return out.Close()
-}
-
 // ---------- fs.delete ----------
 
 func handleFsDeleteTaskWithConfig(gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
+	handleFsDeleteWithContext(context.Background(), gates, task, result)
+}
+func handleFsDeleteWithContext(ctx context.Context, gates taskFeatureGates, task *pb.Task, result *pb.TaskResult) {
 	if gates.disableCommandExecute {
 		mcpReply(result, model.FsDeleteResult{Error: "agent disabled file operations"})
 		return
@@ -475,28 +403,14 @@ func handleFsDeleteTaskWithConfig(gates taskFeatureGates, task *pb.Task, result 
 		mcpReply(result, model.FsDeleteResult{Error: "refusing to delete root"})
 		return
 	}
-	count := 0
-	if req.Recursive {
-		_ = filepath.Walk(clean, func(_ string, _ os.FileInfo, err error) error {
-			if err == nil {
-				count++
-			}
-			return nil
-		})
-		if rmErr := os.RemoveAll(clean); rmErr != nil {
-			mcpReply(result, model.FsDeleteResult{Error: fsErrMsg(rmErr)})
-			return
+	count, err := deleteMCPFile(ctx, clean, req.Recursive)
+	if err != nil {
+		message := fsErrMsg(err)
+		if errors.Is(err, syscall.EISDIR) {
+			message = "is a directory; pass recursive=true to remove"
 		}
-	} else {
-		if rmErr := os.Remove(clean); rmErr != nil {
-			if errors.Is(rmErr, syscall.EISDIR) {
-				mcpReply(result, model.FsDeleteResult{Error: "is a directory; pass recursive=true to remove"})
-				return
-			}
-			mcpReply(result, model.FsDeleteResult{Error: fsErrMsg(rmErr)})
-			return
-		}
-		count = 1
+		mcpReply(result, model.FsDeleteResult{Error: message})
+		return
 	}
 	mcpReply(result, model.FsDeleteResult{DeletedCount: count})
 }

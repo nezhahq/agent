@@ -10,7 +10,8 @@ import (
 )
 
 func openFinalNative(request finalOpenRequest) (result finalOpenResult, resultErr error) {
-	flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK
+	// A device substituted after classification must not become our controlling terminal.
+	flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_CLOEXEC | unix.O_NONBLOCK | unix.O_NOCTTY
 	if request.intent == finalOpenDirectory {
 		flags |= unix.O_DIRECTORY
 	}

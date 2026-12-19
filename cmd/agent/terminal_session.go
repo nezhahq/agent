@@ -50,7 +50,7 @@ type terminalSession struct {
 func newTerminalHandler() terminalHandler {
 	return terminalHandler{
 		openStream: func(ctx context.Context) (pb.NezhaService_IOStreamClient, error) {
-			return client.IOStream(ctx)
+			return streamClient(ctx).IOStream(ctx)
 		},
 		startPTY:          pty.Start,
 		startKeepalive:    (*ioStreamWriteOwner).StartKeepalive,

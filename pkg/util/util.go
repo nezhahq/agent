@@ -11,10 +11,23 @@ import (
 	"os"
 	"slices"
 	"strings"
-	"time"
+	"sync/atomic"
 )
 
 const MacOSChromeUA = "nezha-agent/1.0"
+
+// ChildEnvironment preserves operator-provided variables but never passes the
+// agent's authentication secret into a command, shell or its descendants.
+func ChildEnvironment(base []string) []string {
+	env := make([]string, 0, len(base))
+	for _, entry := range base {
+		key, _, _ := strings.Cut(entry, "=")
+		if !strings.EqualFold(key, "NZ_CLIENT_SECRET") {
+			env = append(env, entry)
+		}
+	}
+	return env
+}
 
 func IsWindows() bool {
 	return os.PathSeparator == '\\' && os.PathListSeparator == ';'
@@ -53,9 +66,15 @@ func RotateQueue1(start, i, size int) int {
 	return (start + i) % size
 }
 
+var resolverStart atomic.Uint64
+
 func RangeRnd[S ~[]E, E any](s S) iter.Seq2[int, E] {
-	index := int(time.Now().Unix()) % len(s)
 	return func(yield func(int, E) bool) {
+		if len(s) == 0 {
+			return
+		}
+		// Periodic probes must not select the same failed resolver on every tick.
+		index := int((resolverStart.Add(1) - 1) % uint64(len(s)))
 		for i := range len(s) {
 			r := RotateQueue1(index, i, len(s))
 			if !yield(r, s[r]) {
@@ -68,8 +87,12 @@ func RangeRnd[S ~[]E, E any](s S) iter.Seq2[int, E] {
 // LookupIP looks up host using the local resolver.
 // It returns a slice of that host's IPv4 and IPv6 addresses.
 func LookupIP(host string) ([]net.IP, error) {
+	return lookupIPWithContext(context.Background(), host)
+}
+
+func lookupIPWithContext(ctx context.Context, host string) ([]net.IP, error) {
 	defaultResolver := net.Resolver{PreferGo: true}
-	addrs, err := defaultResolver.LookupIPAddr(context.Background(), host)
+	addrs, err := defaultResolver.LookupIPAddr(ctx, host)
 	if err != nil {
 		return nil, err
 	}

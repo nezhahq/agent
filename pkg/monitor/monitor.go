@@ -52,6 +52,9 @@ var (
 
 const maxDeviceDataFetchAttempts = 3
 
+// GPU driver and vendor-tool failures are transient, not proof of absence.
+var gpuHostRetryAt, gpuStateRetryAt time.Time
+
 const (
 	CPU = iota + 1
 	GPU
@@ -86,11 +89,22 @@ func tryHost[T any](ctx context.Context, typ uint8, probe hostStateFunc[T]) T {
 	hostLock.Lock()
 	defer hostLock.Unlock()
 	if hostDataFetchAttempts[typ] >= maxDeviceDataFetchAttempts {
-		return value
+		if typ != GPU || time.Now().Before(gpuHostRetryAt) {
+			return value
+		}
+		hostDataFetchAttempts[typ] = 0
 	}
-
-	result, err := probe(ctx)
+	var result T
+	var err error
+	if typ == GPU {
+		result, err = boundedProbe(ctx, &gpuHostBusy, 5*time.Second, probe)
+	} else {
+		result, err = probe(ctx)
+	}
 	if err != nil {
+		if typ == GPU {
+			gpuHostRetryAt = time.Now().Add(time.Minute)
+		}
 		hostDataFetchAttempts[typ]++
 		printf("monitor error: %v, type: %d, attempt: %d", err, typ, hostDataFetchAttempts[typ])
 		return value
@@ -105,11 +119,22 @@ func tryStat[T any](ctx context.Context, typ uint8, probe hostStateFunc[T]) T {
 	stateLock.Lock()
 	defer stateLock.Unlock()
 	if statDataFetchAttempts[typ] >= maxDeviceDataFetchAttempts {
-		return value
+		if typ != GPU || time.Now().Before(gpuStateRetryAt) {
+			return value
+		}
+		statDataFetchAttempts[typ] = 0
 	}
-
-	result, err := probe(ctx)
+	var result T
+	var err error
+	if typ == GPU {
+		result, err = boundedProbe(ctx, &gpuStateBusy, 5*time.Second, probe)
+	} else {
+		result, err = probe(ctx)
+	}
 	if err != nil {
+		if typ == GPU {
+			gpuStateRetryAt = time.Now().Add(time.Minute)
+		}
 		statDataFetchAttempts[typ]++
 		printf("monitor error: %v, type: %d, attempt: %d", err, typ, statDataFetchAttempts[typ])
 		return value

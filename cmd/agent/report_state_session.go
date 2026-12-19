@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"sync"
+	"time"
 
 	pb "github.com/nezhahq/agent/proto"
 )
@@ -82,9 +83,19 @@ func (s *reportStateSession) bind(stream pb.NezhaService_ReportSystemStateClient
 
 func (s *reportStateSession) Context() context.Context { return s.streamContext }
 
-func (s *reportStateSession) Send(state *pb.State) error { return s.owner.Send(state) }
+// Bound individual operations, never the healthy idle cadence between reports.
+func (s *reportStateSession) operationTimer() *time.Timer {
+	return time.AfterFunc(30*time.Second, func() { s.cancelStream(context.DeadlineExceeded) })
+}
+func (s *reportStateSession) Send(state *pb.State) error {
+	defer s.operationTimer().Stop()
+	return s.owner.Send(state)
+}
 
-func (s *reportStateSession) Recv() (*pb.Receipt, error) { return s.stream.Recv() }
+func (s *reportStateSession) Recv() (*pb.Receipt, error) {
+	defer s.operationTimer().Stop()
+	return s.stream.Recv()
+}
 
 func (s *reportStateSession) shutdown(graceContext context.Context, cause error) reportStateShutdownResult {
 	s.shutdownOnce.Do(func() {

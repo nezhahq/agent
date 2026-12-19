@@ -3,48 +3,52 @@
 package conn
 
 import (
+	"bufio"
 	"context"
-	"syscall"
-
-	"github.com/dean2021/goss"
-	"github.com/shirou/gopsutil/v4/net"
+	"errors"
+	"io"
+	"os"
 )
 
-func GetState(_ context.Context) ([]uint64, error) {
-	var tcpConnCount, udpConnCount uint64
-
-	tcpStat, err := goss.ConnectionsWithProtocol(goss.AF_INET, syscall.IPPROTO_TCP)
-	if err == nil {
-		tcpConnCount = uint64(len(tcpStat))
+// Counts do not require process ownership. Stream the four socket tables
+// instead of materializing sockets or walking every process's descriptor tree.
+func GetState(ctx context.Context) ([]uint64, error) {
+	counts := make([]uint64, 2)
+	var failures []error
+	for i, name := range []string{"tcp", "tcp6", "udp", "udp6"} {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
+		f, err := os.Open("/proc/net/" + name)
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		count, err := countSockets(ctx, f)
+		f.Close()
+		if err != nil {
+			failures = append(failures, err)
+			continue
+		}
+		counts[i/2] += count
 	}
-
-	udpStat, err := goss.ConnectionsWithProtocol(goss.AF_INET, syscall.IPPROTO_UDP)
-	if err == nil {
-		udpConnCount = uint64(len(udpStat))
+	if len(failures) == 4 {
+		return nil, errors.Join(failures...)
 	}
+	return counts, nil
+}
 
-	tcpStat6, err := goss.ConnectionsWithProtocol(goss.AF_INET6, syscall.IPPROTO_TCP)
-	if err == nil {
-		tcpConnCount += uint64(len(tcpStat6))
-	}
-
-	udpStat6, err := goss.ConnectionsWithProtocol(goss.AF_INET6, syscall.IPPROTO_UDP)
-	if err == nil {
-		udpConnCount += uint64(len(udpStat6))
-	}
-
-	if tcpConnCount < 1 && udpConnCount < 1 {
-		// fallback to parsing files
-		conns, _ := net.Connections("all")
-		for _, conn := range conns {
-			switch conn.Type {
-			case syscall.SOCK_STREAM:
-				tcpConnCount++
-			case syscall.SOCK_DGRAM:
-				udpConnCount++
-			}
+func countSockets(ctx context.Context, r io.Reader) (uint64, error) {
+	scanner := bufio.NewScanner(r)
+	scanner.Scan() // column header
+	var count uint64
+	for scanner.Scan() {
+		if err := ctx.Err(); err != nil {
+			return 0, err
+		}
+		if len(scanner.Bytes()) != 0 {
+			count++
 		}
 	}
-
-	return []uint64{tcpConnCount, udpConnCount}, nil
+	return count, scanner.Err()
 }

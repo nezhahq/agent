@@ -1,10 +1,12 @@
 package main
 
 import (
-	"hash/fnv"
+	"context"
+	"hash/maphash"
 	"runtime"
 	"strings"
 	"sync"
+	"time"
 )
 
 // fsPathLockStripes is the fixed number of mutexes the locker holds. Paths
@@ -25,13 +27,14 @@ const fsPathLockStripes = 1024
 // defend against non-MCP writers; callers must layer a platform-level file
 // lock for that, documented at the fs.write / fs.transfer upload sites.
 type fsPathLocker struct {
+	seed                    maphash.Seed
 	stripes                 [fsPathLockStripes]sync.Mutex
 	beforeStripeLockForTest func(*sync.Mutex)
 	afterStripeLockForTest  func()
 }
 
 func newFsPathLocker() *fsPathLocker {
-	return &fsPathLocker{}
+	return &fsPathLocker{seed: maphash.MakeSeed()}
 }
 
 // normalizeLockKey folds case on case-insensitive filesystems so the same
@@ -46,9 +49,8 @@ func normalizeLockKey(path string) string {
 }
 
 func (l *fsPathLocker) stripe(path string) *sync.Mutex {
-	h := fnv.New32a()
-	_, _ = h.Write([]byte(normalizeLockKey(path)))
-	return &l.stripes[h.Sum32()%fsPathLockStripes]
+	// A per-locker random seed avoids predictable contention between unrelated names.
+	return &l.stripes[maphash.String(l.seed, normalizeLockKey(path))%fsPathLockStripes]
 }
 
 // lock acquires the path's stripe mutex and returns an unlock function. The
@@ -67,6 +69,32 @@ func (l *fsPathLocker) lock(path string) func() {
 	var once sync.Once
 	return func() {
 		once.Do(func() { pm.Unlock() })
+	}
+}
+
+// A hung filesystem can pin a stripe. Wait without spawning another
+// uninterruptible waiter and never retain an upload past its deadline.
+func (l *fsPathLocker) lockForMutation(ctx context.Context, key string) (func(), error) {
+	pm := l.stripe(key)
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if pm.TryLock() {
+		return pm.Unlock, nil
+	}
+	wait, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	retry := time.NewTicker(5 * time.Millisecond)
+	defer retry.Stop()
+	for {
+		select {
+		case <-wait.Done():
+			return nil, wait.Err()
+		case <-retry.C:
+			if pm.TryLock() {
+				return pm.Unlock, nil
+			}
+		}
 	}
 }
 
