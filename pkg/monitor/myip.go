@@ -48,7 +48,9 @@ func FetchIP(config *model.AgentConfig, useIPv6CountryCode bool) *pb.GeoIP {
 	geoIPLock.Lock()
 	if retryTimes > 2 && time.Now().Before(latestRetryAt.Add(latestRetryAt.Sub(failedStartedAt)*time.Duration(2))) {
 		// The dashboard substitutes its connection address for an empty pair.
-		// Recovery must resend even the exact pair seen before that fallback.
+		// Entering fallback and recovering the same pair both need an RPC.
+		// Keep an unacknowledged transition dirty, but don't resend on every poll.
+		geoIPChanged = geoIPChanged || lastIPv4 != "" || lastIPv6 != ""
 		lastIPv4, lastIPv6 = "", ""
 		geoIPLock.Unlock()
 		logger.Println("IP地址获取失败次数过多，fallback到agent连接IP")
@@ -62,26 +64,14 @@ func FetchIP(config *model.AgentConfig, useIPv6CountryCode bool) *pb.GeoIP {
 	}
 	geoIPLock.Unlock()
 
-	var ipv4, ipv6 string
 	endpoints := cfList
 	if config != nil && len(config.CustomIPApi) > 0 {
 		endpoints = config.CustomIPApi
 	}
-	probe := fetchIPProbe
-	// The report deadline must also stop each HTTP lookup, not just abandon
-	// its result and leave the only worker busy until every endpoint expires.
-	pair, err := boundedProbe(context.Background(), &ipBusy, 8*time.Second, func(ctx context.Context) ([2]string, error) {
-		var result [2]string
-		var wg sync.WaitGroup
-		wg.Go(func() { result[0] = probe(ctx, endpoints, false) })
-		wg.Go(func() { result[1] = probe(ctx, endpoints, true) })
-		wg.Wait()
-		return result, nil
-	})
-	if err == errProbeBusy {
+	if !ipBusy.CompareAndSwap(false, true) {
 		return nil
 	}
-	ipv4, ipv6 = pair[0], pair[1]
+	ipv4, ipv6 := lookupIPPair(endpoints)
 
 	geoIPLock.Lock()
 	defer geoIPLock.Unlock()
@@ -119,6 +109,40 @@ func FetchIP(config *model.AgentConfig, useIPv6CountryCode bool) *pb.GeoIP {
 	}
 
 	return nil
+}
+
+// Publish each family independently: at the shared deadline the other lookup
+// may still be unwinding. Only release the slot after both workers have exited.
+func lookupIPPair(endpoints []string) (string, string) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	probe := fetchIPProbe
+	var mu sync.Mutex
+	var pair [2]string
+	done := make(chan struct{})
+	go func() {
+		var wg sync.WaitGroup
+		for i := range pair {
+			wg.Go(func() {
+				ip := probe(ctx, endpoints, i == 1)
+				mu.Lock()
+				if ctx.Err() == nil {
+					pair[i] = ip
+				}
+				mu.Unlock()
+			})
+		}
+		wg.Wait()
+		ipBusy.Store(false)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-ctx.Done():
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	return pair[0], pair[1]
 }
 
 func GeoIPChanged() bool {

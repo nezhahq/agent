@@ -77,14 +77,105 @@ func TestResultBackpressureStopsOnSessionExit(t *testing.T) {
 		}
 		select {
 		case <-finished:
-			t.Error("receiver bypassed backpressure")
 		default:
+			t.Error("receiver blocked behind ordinary work")
+		}
+		if len(s.pendingResults) != 1 {
+			t.Errorf("queued %d tasks, want one", len(s.pendingResults))
 		}
 		s.signalExit(context.Canceled)
 		<-finished
 		synctest.Wait()
-		if len(s.resultSlots) != 0 || len(started) != 32 {
-			t.Errorf("after exit: occupied %d, started %d", len(s.resultSlots), len(started))
+		if len(s.resultSlots) != 0 || len(started) != 32 || len(s.pendingResults) != 0 || s.pendingResultBytes != 0 {
+			t.Errorf("after exit: occupied %d, started %d, pending %d", len(s.resultSlots), len(started), len(s.pendingResults))
+		}
+	})
+}
+
+func TestResultQueueLimitsPreserveControlDispatch(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newConnectionSession(t.Context())
+		defer s.signalExit(context.Canceled)
+		release := make(chan struct{})
+		started := make(chan uint64, 70)
+		busy := make(chan *pb.TaskResult, 10)
+		var applied bool
+		e := agentTaskExecution{session: s, parent: s.exitContext, runTask: func(ctx context.Context, _ *model.AgentConfig, task *pb.Task) *pb.TaskResult {
+			if task.Type == model.TaskTypeServerTransferApply {
+				applied = true
+				return nil
+			}
+			started <- task.Id
+			select {
+			case <-ctx.Done():
+			case <-release:
+			}
+			return nil
+		}, send: func(result *pb.TaskResult) error {
+			busy <- result
+			<-s.exitContext.Done()
+			return nil
+		}}
+		for id := uint64(1); id <= 73; id++ {
+			e.dispatch(&pb.Task{Id: id, Type: model.TaskTypeCommand})
+		}
+		e.dispatch(&pb.Task{Type: model.TaskTypeServerTransferApply})
+		synctest.Wait()
+		if len(started) != 32 || len(s.pendingResults) != 32 || len(busy) != 8 || !applied || s.exitContext.Err() != nil {
+			t.Fatalf("running=%d pending=%d busy=%d control=%t", len(started), len(s.pendingResults), len(busy), applied)
+		}
+		seen := map[uint64]bool{}
+		for len(busy) > 0 {
+			r := <-busy
+			if r.Successful || r.Data == "" || r.Type != model.TaskTypeCommand || r.Id < 65 || r.Id > 72 || seen[r.Id] {
+				t.Fatalf("invalid overload response %v", r)
+			}
+			seen[r.Id] = true
+		}
+		close(release)
+		synctest.Wait()
+		if len(started) != 64 || len(s.resultSlots) != 0 || len(s.pendingResults) != 0 {
+			t.Fatalf("after drain: started=%d active=%d pending=%d", len(started), len(s.resultSlots), len(s.pendingResults))
+		}
+		for len(started) > 0 {
+			id := <-started
+			if id < 1 || id > 64 || seen[id] {
+				t.Fatalf("unexpected or repeated execution %d", id)
+			}
+			seen[id] = true
+		}
+		s.signalExit(context.Canceled)
+		synctest.Wait()
+		if len(s.busyReplies) != 0 {
+			t.Error("busy replies retained after exit")
+		}
+	})
+}
+
+func TestResultQueueByteLimitAndExitWithStalledWorker(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		s := newConnectionSession(t.Context())
+		s.resultSlots = make(chan struct{}, 4)
+		stalled := make(chan struct{})
+		defer close(stalled)
+		for range cap(s.resultSlots) {
+			if !s.submitResultTask(pendingResultTask{run: func() { <-stalled }}) {
+				t.Fatal("idle worker rejected task")
+			}
+		}
+		synctest.Wait()
+		run := func() { t.Error("queued task started after exit") }
+		for range 2 {
+			if !s.submitResultTask(pendingResultTask{bytes: 4 << 20, run: run}) {
+				t.Fatal("rejected a task within the byte budget")
+			}
+		}
+		if s.submitResultTask(pendingResultTask{bytes: 1, run: run}) {
+			t.Error("accepted task beyond the 8 MiB budget")
+		}
+		s.signalExit(context.Canceled)
+		if len(s.pendingResults) != 0 || s.pendingResultBytes != 0 || s.submitResultTask(pendingResultTask{run: run}) {
+			t.Error("exiting session retained or admitted queued work while workers were stalled")
 		}
 	})
 }

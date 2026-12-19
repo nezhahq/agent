@@ -13,6 +13,54 @@ import (
 	"github.com/nezhahq/agent/model"
 )
 
+func TestIPBudgetRetainsCompletedFamily(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		v4, v6 string
+	}{
+		{"IPv4", "192.0.2.4", ""},
+		{"IPv6", "", "2001:db8::4"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				saved := captureMonitorTestState()
+				defer saved.restore()
+				retryTimes = 1
+				var calls atomic.Int32
+				fetchIPProbe = func(ctx context.Context, _ []string, v6 bool) string {
+					calls.Add(1)
+					address := tc.v4
+					if v6 {
+						address = tc.v6
+					}
+					if address != "" {
+						return address
+					}
+					<-ctx.Done()
+					time.Sleep(time.Second)
+					return ""
+				}
+				start := time.Now()
+				got := FetchIP(nil, tc.v4 != "")
+				if got.GetIp().GetIpv4() != tc.v4 || got.GetIp().GetIpv6() != tc.v6 || retryTimes != 0 {
+					t.Errorf("partial result=%v retries=%d", got, retryTimes)
+				}
+				if elapsed := time.Since(start); elapsed != 8*time.Second {
+					t.Errorf("deadline elapsed: %v", elapsed)
+				}
+				if !ipBusy.Load() || FetchIP(nil, false) != nil || calls.Load() != 2 {
+					t.Error("overlapping lookup while canceled worker still running")
+				}
+				time.Sleep(time.Second)
+				synctest.Wait()
+				if ipBusy.Load() {
+					t.Error("lookup slot was not released")
+				}
+			})
+		})
+	}
+}
+
 func TestIPBudgetCancelsBothLookups(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		saved := captureMonitorTestState()
