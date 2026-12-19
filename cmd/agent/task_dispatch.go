@@ -5,6 +5,7 @@ import (
 
 	"github.com/nezhahq/agent/model"
 	pb "github.com/nezhahq/agent/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 func receiveTasksDaemon(tasks *requestTaskSession, session *connectionSession) {
@@ -100,20 +101,36 @@ func (e agentTaskExecution) dispatch(task *pb.Task) {
 		go e.runAgentTask(e.parent, config, task)
 		return
 	}
-	// Bound work before starting the goroutine, including time waiting for Send.
-	select {
-	case e.session.resultSlots <- struct{}{}:
-	case <-e.session.exitContext.Done():
-		return
-	case <-e.parent.Done():
+	if e.parent.Err() != nil {
 		return
 	}
-	go func() {
-		defer func() { <-e.session.resultSlots }()
-		if e.session.exitContext.Err() == nil {
+	if !e.session.submitResultTask(pendingResultTask{bytes: proto.Size(task), run: func() {
+		if e.parent.Err() == nil {
 			e.runAgentTask(e.parent, config, task)
 		}
-	}()
+	}}) {
+		e.rejectBusyTask(task.GetId(), task.GetType())
+	}
+}
+
+// Keep overload responses independent of the configuration reply budget.
+// If Send itself stalls, never create unbounded waiters or retain task bodies.
+func (e agentTaskExecution) rejectBusyTask(id, taskType uint64) {
+	s := e.session
+	select {
+	case <-s.exitContext.Done():
+	case s.busyReplies <- struct{}{}:
+		go func() {
+			defer func() { <-s.busyReplies }()
+			if s.exitContext.Err() == nil {
+				if err := e.send(&pb.TaskResult{Id: id, Type: taskType, Data: "agent task queue full"}); err != nil {
+					s.signalExit(err)
+				}
+			}
+		}()
+	default:
+		s.busyWarning.Do(func() { println("task queue and overload reply budget exhausted") })
+	}
 }
 
 func (e agentTaskExecution) runAgentTask(

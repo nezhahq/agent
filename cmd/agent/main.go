@@ -639,19 +639,12 @@ func doSelfUpdate(config updateConfigTuple, useLocalVersion bool) (exit bool) {
 
 	// Never treat disappearance of a public temporary file as evidence of
 	// installation. Contending agents skip this check rather than exit.
-	statFile := executablePath + ".update.lock"
-	stat, err := os.OpenFile(statFile, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	release, err := acquireSelfUpdateLock(executablePath)
 	if err != nil {
-		printf("failed to create self-update stat file: %v", err)
+		printf("failed to acquire self-update lock: %v", err)
 		return
 	}
-
-	defer func() {
-		stat.Close()
-		if err := os.Remove(statFile); err != nil {
-			printf("remove stat failed: %v", err)
-		}
-	}()
+	defer release()
 
 	printf("检查更新: %v", v)
 	var latest *selfupdate.Release
