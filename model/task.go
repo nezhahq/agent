@@ -22,6 +22,7 @@ const (
 	TaskTypeFsWrite
 	TaskTypeFsDelete
 	TaskTypeFsTransfer
+	TaskTypeUpgradeFromDashboard
 )
 
 type TerminalTask struct {
