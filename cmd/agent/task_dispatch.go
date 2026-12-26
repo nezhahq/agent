@@ -201,7 +201,7 @@ func doTaskWithSnapshot(
 	case model.TaskTypeUpgrade:
 		handleUpgradeTaskWithConfig(updateConfigTupleFrom(config), gates)
 	case model.TaskTypeUpgradeFromDashboard:
-		if handleDashboardUpgradeTask(parent, gates, task) {
+		if handleDashboardUpgradeTask(parent, config, task) {
 			exitAfterUpdate()
 		}
 		return nil

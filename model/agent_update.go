@@ -17,8 +17,9 @@ type AgentUpdateRequest struct {
 	Version string `json:"version"`
 	OS      string `json:"os"`
 	Arch    string `json:"arch"`
-	// Repo is the GitHub repository ("owner/repo") compiled into a custom
-	// build. Empty means the upstream releases.
+	// Source identifies the release host. Older clients omit it for GitHub.
+	Source string `json:"source,omitempty"`
+	// Repo is an owner/repository pair on that host.
 	Repo  string `json:"repo,omitempty"`
 	Error string `json:"error,omitempty"`
 }
@@ -33,5 +34,7 @@ type AgentUpdateManifest struct {
 }
 
 type AgentUpdateResult struct {
-	Error string `json:"error,omitempty"`
+	Installed bool   `json:"installed"`
+	Version   string `json:"version,omitempty"`
+	Error     string `json:"error,omitempty"`
 }

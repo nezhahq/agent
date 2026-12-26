@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/sha256"
@@ -10,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"runtime"
 	"strings"
 	"time"
@@ -19,6 +22,7 @@ import (
 	"github.com/nezhahq/go-github-selfupdate/selfupdate"
 
 	"github.com/nezhahq/agent/model"
+	"github.com/nezhahq/agent/pkg/monitor"
 	pb "github.com/nezhahq/agent/proto"
 )
 
@@ -34,7 +38,7 @@ const (
 // handleDashboardUpgradeTask installs the release that the dashboard streams to
 // this agent, for hosts that cannot reach a release server. It reports whether
 // a new binary is in place, in which case the process has to restart.
-func handleDashboardUpgradeTask(parent context.Context, gates taskFeatureGates, task *pb.Task) (updated bool) {
+func handleDashboardUpgradeTask(parent context.Context, config *model.AgentConfig, task *pb.Task) (updated bool) {
 	var target model.AgentUpdateTask
 	if err := json.Unmarshal([]byte(task.GetData()), &target); err != nil || target.StreamID == "" {
 		printf("面板推送更新的任务参数无效")
@@ -59,7 +63,7 @@ func handleDashboardUpgradeTask(parent context.Context, gates taskFeatureGates, 
 		return false
 	}
 
-	updated, err = receiveDashboardUpdate(streamWithSerialSender{stream: stream, sender: owner}, gates, executablePath)
+	updated, err = receiveDashboardUpdate(streamWithSerialSender{stream: stream, sender: owner}, config, executablePath)
 	if err != nil {
 		printf("面板推送更新失败: %v", err)
 	}
@@ -78,19 +82,32 @@ func handleDashboardUpgradeTask(parent context.Context, gates taskFeatureGates, 
 
 // receiveDashboardUpdate is the agent side of the exchange described at
 // model.AgentUpdateTask.
-func receiveDashboardUpdate(stream fsTransferStream, gates taskFeatureGates, executable string) (updated bool, err error) {
-	current, finish, err := beginDashboardUpdate(gates, executable)
+func receiveDashboardUpdate(stream fsTransferStream, config *model.AgentConfig, executable string) (updated bool, err error) {
+	current, unlock, err := beginDashboardUpdate(config, executable)
 	if err != nil {
 		_ = sendUpdateMessage(stream, model.AgentUpdateRequest{Error: updateErrorText(err)})
 		return false, err
 	}
-	defer finish()
+	defer func() {
+		unlock()
+		// The running process still reports its old version until it exits.
+		if !updated {
+			updateInProgress.Store(false)
+		}
+	}()
+
+	source := selectUpdateSource(updateRepo, updateConfigTupleFrom(config), monitor.CachedCountryCode())
+	host := "github"
+	if source.kind == updateSourceAtomGit {
+		host = "atomgit"
+	}
 
 	if err := sendUpdateMessage(stream, model.AgentUpdateRequest{
 		Version: current.String(),
 		OS:      runtime.GOOS,
 		Arch:    runtime.GOARCH,
-		Repo:    strings.TrimSpace(updateRepo),
+		Source:  host,
+		Repo:    source.repo,
 	}); err != nil {
 		return false, err
 	}
@@ -114,26 +131,33 @@ func receiveDashboardUpdate(stream fsTransferStream, gates taskFeatureGates, exe
 	if err = installDashboardUpdate(stream, manifest, current, executable); err != nil {
 		result.Error = updateErrorText(err)
 	} else {
+		updated = true
+		result.Installed = true
+		result.Version = manifest.Version
 		printf("已经更新至: %v", manifest.Version)
 	}
 	if sendErr := sendUpdateMessage(stream, result); sendErr != nil {
 		// What is on disk decides whether to restart, not who heard about it.
 		printf("面板推送更新结果发送失败: %v", sendErr)
 	}
-	return err == nil, err
+	return updated, err
 }
 
-// beginDashboardUpdate checks whether this agent takes a binary from the
-// dashboard and keeps other updates out until finish is called.
-func beginDashboardUpdate(gates taskFeatureGates, executable string) (current semver.Version, finish func(), err error) {
-	if gates.disableForceUpdate {
+// beginDashboardUpdate enforces local policy before requesting any package.
+// The caller releases the file lock but keeps the process guard until restart
+// if the executable has changed.
+func beginDashboardUpdate(config *model.AgentConfig, executable string) (current semver.Version, releaseFile func(), err error) {
+	if config.DisableForceUpdate {
 		return current, nil, errors.New("disable_force_update is set on the agent")
 	}
 	// Unlike a self-update, whose binary comes from a release server this agent
 	// chose, this one is whatever the dashboard sends. Running it is no
 	// different from running a command.
-	if gates.disableCommandExecute {
+	if config.DisableCommandExecute {
 		return current, nil, errors.New("disable_command_execute is set on the agent")
+	}
+	if config.DisableAutoUpdate {
+		return current, nil, errors.New("disable_auto_update is set on the agent")
 	}
 	current, err = semver.Parse(version)
 	if err != nil {
@@ -147,10 +171,7 @@ func beginDashboardUpdate(gates taskFeatureGates, executable string) (current se
 		updateInProgress.Store(false)
 		return current, nil, fmt.Errorf("acquire self-update lock: %w", err)
 	}
-	return current, func() {
-		unlock()
-		updateInProgress.Store(false)
-	}, nil
+	return current, unlock, nil
 }
 
 func installDashboardUpdate(stream fsTransferStream, manifest model.AgentUpdateManifest, current semver.Version, executable string) error {
@@ -177,8 +198,26 @@ func installDashboardUpdate(stream fsTransferStream, manifest model.AgentUpdateM
 	if err != nil {
 		return err
 	}
-	limited := http.MaxBytesReader(nil, io.NopCloser(binary), maxUpdateBinarySize)
+	if closer, ok := binary.(io.Closer); ok {
+		defer closer.Close()
+	}
+	buffered := bufio.NewReader(binary)
+	if _, err := buffered.Peek(1); err != nil {
+		return fmt.Errorf("empty or unreadable agent binary: %w", err)
+	}
+	limited := http.MaxBytesReader(nil, io.NopCloser(buffered), maxUpdateBinarySize)
 	err = update.Apply(limited, update.Options{TargetPath: executable})
+	if err == nil {
+		return nil
+	}
+	// go-update can leave its staging file on write or rename failure.
+	// Keep the backup intact if restoring the previous executable failed.
+	staging := filepath.Join(filepath.Dir(executable), "."+filepath.Base(executable)+".new")
+	if info, statErr := os.Lstat(staging); statErr == nil && info.Mode().IsRegular() {
+		if removeErr := os.Remove(staging); removeErr != nil {
+			printf("清理更新文件失败: %v", removeErr)
+		}
+	}
 	if rollbackErr := update.RollbackError(err); rollbackErr != nil {
 		return fmt.Errorf("%w; the previous binary could not be restored: %w", err, rollbackErr)
 	}
