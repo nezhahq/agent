@@ -70,14 +70,15 @@ func (e agentTaskExecution) dispatch(task *pb.Task) {
 		}
 		e.runAgentTask(e.parent, nil, task)
 		return
-	case model.TaskTypeTerminalGRPC, model.TaskTypeNAT, model.TaskTypeFM, model.TaskTypeFsTransfer:
+	case model.TaskTypeTerminalGRPC, model.TaskTypeNAT, model.TaskTypeFM, model.TaskTypeFsTransfer,
+		model.TaskTypeUpgradeFromDashboard:
 		config := loadRuntimeConfig()
 		if e.session != nil {
 			slots := e.session.interactiveSlots
 			switch task.GetType() {
 			case model.TaskTypeNAT:
 				slots = e.session.natSlots
-			case model.TaskTypeFsTransfer:
+			case model.TaskTypeFsTransfer, model.TaskTypeUpgradeFromDashboard:
 				slots = e.session.transferSlots
 			}
 			select {
@@ -199,6 +200,11 @@ func doTaskWithSnapshot(
 		handleCommandWithContext(parent, gates, task, result)
 	case model.TaskTypeUpgrade:
 		handleUpgradeTaskWithConfig(updateConfigTupleFrom(config), gates)
+	case model.TaskTypeUpgradeFromDashboard:
+		if handleDashboardUpgradeTask(parent, config, task) {
+			exitAfterUpdate()
+		}
+		return nil
 	case model.TaskTypeTerminalGRPC:
 		handleTerminalTaskWithConfig(parent, gates, task)
 		return nil

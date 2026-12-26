@@ -607,7 +607,11 @@ func doSelfUpdate(config updateConfigTuple, useLocalVersion bool) (exit bool) {
 	if !updateInProgress.CompareAndSwap(false, true) {
 		return false
 	}
-	defer updateInProgress.Store(false)
+	defer func() {
+		if !exit {
+			updateInProgress.Store(false)
+		}
+	}()
 	v, err := semver.Parse(version)
 	if err != nil {
 		printf("failed to parse current version string: %v", err)
