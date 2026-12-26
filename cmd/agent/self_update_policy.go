@@ -1,9 +1,10 @@
 package main
 
 import (
-	"github.com/blang/semver"
-	"github.com/nezhahq/go-github-selfupdate/selfupdate"
 	"sync/atomic"
+
+	"github.com/blang/semver/v4"
+	"github.com/nezhahq/go-github-selfupdate/selfupdate"
 )
 
 var updateInProgress atomic.Bool
@@ -13,8 +14,8 @@ type releaseUpdater interface {
 	UpdateTo(*selfupdate.Release, string) error
 }
 
-// Detect and install the same release. UpdateSelf checks equality only, so a
-// lagging mirror could otherwise downgrade even a scheduled update.
+// Install the exact release we compared. A lagging mirror must never cause a
+// downgrade, and a no-op must not trigger a restart.
 func installNewerRelease(updater releaseUpdater, repo, path string, current semver.Version) (*selfupdate.Release, error) {
 	release, found, err := updater.DetectLatest(repo)
 	if err != nil || !found || release == nil || !release.Version.GT(current) {

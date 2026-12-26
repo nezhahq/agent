@@ -17,7 +17,7 @@ import (
 	"strings"
 	"time"
 
-	"github.com/blang/semver"
+	"github.com/blang/semver/v4"
 	"github.com/inconshreveable/go-update"
 	"github.com/nezhahq/go-github-selfupdate/selfupdate"
 

@@ -2,9 +2,10 @@ package main
 
 import (
 	"errors"
-	"github.com/blang/semver"
-	"github.com/nezhahq/go-github-selfupdate/selfupdate"
 	"testing"
+
+	"github.com/blang/semver/v4"
+	"github.com/nezhahq/go-github-selfupdate/selfupdate"
 )
 
 type observedReleaseUpdater struct {
