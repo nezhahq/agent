@@ -392,6 +392,13 @@ func openReportState(
 	return reportSession, nil
 }
 
+func serviceDependenciesForPlatform(platform string) []string {
+	if platform == "linux-systemd" {
+		return []string{"After=network-online.target time-sync.target"}
+	}
+	return nil
+}
+
 func runService(action string, path string) {
 	startupConfig := startupConfigViewFrom(loadRuntimeConfig())
 	winConfig := map[string]interface{}{
@@ -412,6 +419,9 @@ func runService(action string, path string) {
 		Description:      "哪吒监控 Agent",
 		WorkingDirectory: filepath.Dir(executablePath),
 		Option:           winConfig,
+	}
+	if sys := service.ChosenSystem(); sys != nil {
+		svcConfig.Dependencies = serviceDependenciesForPlatform(sys.String())
 	}
 
 	prg := &commands.Program{

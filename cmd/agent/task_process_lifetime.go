@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"os"
 	"sync"
 	"time"
 )
@@ -47,4 +46,3 @@ func (l *taskProcessLifetime) stop() {
 	case <-time.After(4 * time.Second):
 	}
 }
-func exitAfterUpdate() { agentProcesses.stop(); os.Exit(1) }
