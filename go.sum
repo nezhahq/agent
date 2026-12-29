@@ -80,8 +80,8 @@ github.com/mitchellh/reflectwalk v1.0.2 h1:G2LzWKi524PWgd3mLHV8Y5k7s6XUvT0Gef6zx
 github.com/mitchellh/reflectwalk v1.0.2/go.mod h1:mSTlrgnPZtwu0c4WaC2kGObEpuNDbx0jmZXqmk4esnw=
 github.com/nezhahq/go-github-selfupdate v0.0.0-20261226045511-401ad3c2d4c1 h1:4MoKoslp6tLnvTt+yG8aQAJBrBmpGKIC6zaGiCptwrk=
 github.com/nezhahq/go-github-selfupdate v0.0.0-20261226045511-401ad3c2d4c1/go.mod h1:XWvf5LDzsNhhsUtIxym2gdJ7KO0BDnO+TDuYVqXBMC8=
-github.com/nezhahq/service v0.0.0-20250122132143-5f38afb105e9 h1:BXowwSdGVKOpSKiNBQA9Ax2mBcf9B31Zbbz99PBqRhM=
-github.com/nezhahq/service v0.0.0-20250122132143-5f38afb105e9/go.mod h1:uOZzv+KTXyvRkfWd2Cj9QE/OK/J/fEVphGwUWBzgcx8=
+github.com/nezhahq/service v0.0.0-20261229153210-cd150eecd950 h1:U9HtQTClrzS8WEH+5IdurIfEUq64fIhElWYdVCd7msI=
+github.com/nezhahq/service v0.0.0-20261229153210-cd150eecd950/go.mod h1:uOZzv+KTXyvRkfWd2Cj9QE/OK/J/fEVphGwUWBzgcx8=
 github.com/nezhahq/xsyslog v1.0.1 h1:xWpx8ZHtoRuUYo7Cs0EZ/kvA6O/y3Ebj5VPdX49xlZw=
 github.com/nezhahq/xsyslog v1.0.1/go.mod h1:wRJ6n/bly5i71/ZWhnoA39v0rFvr3Q1PSlIlExbX3fk=
 github.com/pkg/diff v0.0.0-20210226163009-20ebb0f2a09e/go.mod h1:pJLUxLENpZxwdsKMEsNbx1VGcRFpLqf3715MtcvvzbA=

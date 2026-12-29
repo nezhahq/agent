@@ -16,7 +16,7 @@ require (
 	github.com/knadh/koanf/providers/file v1.2.1
 	github.com/knadh/koanf/v2 v2.4.1
 	github.com/nezhahq/go-github-selfupdate v0.0.0-20261226045511-401ad3c2d4c1
-	github.com/nezhahq/service v0.0.0-20250122132143-5f38afb105e9
+	github.com/nezhahq/service v0.0.0-20261229153210-cd150eecd950
 	github.com/prometheus-community/pro-bing v0.9.1
 	github.com/refraction-networking/utls v1.8.2
 	github.com/shirou/gopsutil/v4 v4.26.11
