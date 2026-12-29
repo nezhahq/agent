@@ -21,9 +21,9 @@ var resolveUpdatedExecutable = func() (string, error) {
 	return os.Executable()
 }
 
-func prepareForUpdateRestart() {
+func prepareForUpdateRestart() bool {
 	closeActiveSessionForUpdate()
-	agentProcesses.stop()
+	return agentProcesses.stopAndWait()
 }
 
 func buildUpdateExecArgs(execPath string, args []string) []string {

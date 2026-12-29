@@ -16,7 +16,7 @@ type taskProcessLifetime struct {
 	running sync.WaitGroup
 }
 
-var agentProcesses taskProcessLifetime
+var agentProcesses = new(taskProcessLifetime)
 
 func (l *taskProcessLifetime) begin(parent context.Context) (context.Context, func(), bool) {
 	l.mu.Lock()
@@ -32,7 +32,12 @@ func (l *taskProcessLifetime) begin(parent context.Context) (context.Context, fu
 	stop := context.AfterFunc(l.ctx, cancel)
 	return ctx, func() { stop(); cancel(); l.running.Done() }, true
 }
+
 func (l *taskProcessLifetime) stop() {
+	l.stopAndWait()
+}
+
+func (l *taskProcessLifetime) stopAndWait() bool {
 	l.mu.Lock()
 	l.closing = true
 	if l.cancel != nil {
@@ -43,6 +48,8 @@ func (l *taskProcessLifetime) stop() {
 	go func() { l.running.Wait(); close(done) }()
 	select {
 	case <-done:
+		return true
 	case <-time.After(4 * time.Second):
+		return false
 	}
 }

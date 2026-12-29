@@ -74,6 +74,14 @@ func (h terminalHandler) run(parent context.Context, gates taskFeatureGates, tas
 		return
 	}
 
+	// A dashboard upgrade is itself a stream task. Join only process
+	// owners on restart, including terminals from a previous connection.
+	parent, finish, ok := agentProcesses.begin(parent)
+	if !ok {
+		return
+	}
+	defer finish()
+
 	streamContext, cancelStream := context.WithCancelCause(parent)
 	stream, err := h.openStream(streamContext)
 	if err != nil {

@@ -12,7 +12,11 @@ import (
 var execUpdatedBinary = unix.Exec
 
 func exitAfterUpdate() {
-	prepareForUpdateRestart()
+	if !prepareForUpdateRestart() {
+		printf("等待任务进程退出超时，回退为退出重启")
+		exitUpdatedProcess(1)
+		return
+	}
 	execPath, err := resolveUpdatedExecutable()
 	if err == nil && execPath == "" {
 		err = errors.New("empty executable path")

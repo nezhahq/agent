@@ -8,25 +8,18 @@ import (
 	"os"
 	"reflect"
 	"testing"
+	"testing/synctest"
+
+	"github.com/nezhahq/agent/model"
+	"github.com/nezhahq/agent/pkg/pty"
+	pb "github.com/nezhahq/agent/proto"
 )
 
 func resetAgentProcessesForTest(t *testing.T) {
 	t.Helper()
-	agentProcesses.mu.Lock()
-	origClosing := agentProcesses.closing
-	origCtx := agentProcesses.ctx
-	origCancel := agentProcesses.cancel
-	agentProcesses.closing = false
-	agentProcesses.ctx = nil
-	agentProcesses.cancel = nil
-	agentProcesses.mu.Unlock()
-	t.Cleanup(func() {
-		agentProcesses.mu.Lock()
-		agentProcesses.closing = origClosing
-		agentProcesses.ctx = origCtx
-		agentProcesses.cancel = origCancel
-		agentProcesses.mu.Unlock()
-	})
+	previous := agentProcesses
+	agentProcesses = new(taskProcessLifetime)
+	t.Cleanup(func() { agentProcesses = previous })
 }
 
 func TestExitAfterUpdate_ExecsNewBinaryAfterStoppingSessionAndTasks(t *testing.T) {
@@ -48,7 +41,10 @@ func TestExitAfterUpdate_ExecsNewBinaryAfterStoppingSessionAndTasks(t *testing.T
 	if !ok {
 		t.Fatal("failed to register task process")
 	}
-	finish()
+	go func() {
+		<-taskCtx.Done()
+		finish()
+	}()
 
 	var events []string
 	var gotPath string
@@ -154,4 +150,85 @@ func TestExitAfterUpdate_FallsBackToExitOnResolveError(t *testing.T) {
 	if gotCode != 1 {
 		t.Fatalf("got exit code %d, want 1", gotCode)
 	}
+}
+
+type restartingTerminal struct {
+	*terminalTestPTY
+	release chan struct{}
+}
+
+func (p *restartingTerminal) Close() error {
+	<-p.release
+	return p.terminalTestPTY.Close()
+}
+
+func TestUpdateWaitsForTerminalCleanup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resetAgentProcessesForTest(t)
+		session := newConnectionSession(context.Background())
+		previous := activeSession.Swap(session)
+		defer activeSession.Store(previous)
+		tty := &restartingTerminal{newTerminalTestPTY(), make(chan struct{})}
+		stream := &terminalTestStream{}
+		stream.recvHook = func() (*pb.IOStreamData, error) {
+			<-stream.ctx.Done()
+			return nil, context.Cause(stream.ctx)
+		}
+		handler := newTerminalHandler()
+		handler.openStream = func(ctx context.Context) (pb.NezhaService_IOStreamClient, error) {
+			stream.ctx = ctx
+			return stream, nil
+		}
+		handler.startPTY = func() (pty.IPty, error) { return tty, nil }
+		session.startLongLivedStreamTask(func(ctx context.Context) {
+			handler.run(ctx, taskFeatureGates{}, &pb.Task{Type: model.TaskTypeTerminalGRPC, Data: `{"StreamID":"monitor-terminal"}`})
+		})
+		awaitStreamSignal(t, tty.readEntered, "terminal ready")
+
+		originalExec, originalExit := execUpdatedBinary, exitUpdatedProcess
+		defer func() { execUpdatedBinary, exitUpdatedProcess = originalExec, originalExit }()
+		execs := 0
+		execUpdatedBinary = func(string, []string, []string) error {
+			execs++
+			if tty.closes() != 1 {
+				t.Error("exec before terminal cleanup")
+			}
+			return nil
+		}
+		exitUpdatedProcess = func(int) { t.Error("unexpected restart fallback") }
+		// Dashboard upgrades are themselves registered stream tasks.
+		session.startLongLivedStreamTask(func(context.Context) { exitAfterUpdate() })
+		synctest.Wait()
+		if session.longLivedTaskContext.Err() == nil || execs != 0 {
+			t.Error("restart must cancel the session and wait for PTY close")
+		}
+		close(tty.release)
+		synctest.Wait()
+		if execs != 1 || tty.closes() != 1 || session.longLivedStreamTasks.activeCount() != 0 {
+			t.Error("restart did not complete exactly once after terminal cleanup")
+		}
+	})
+}
+
+func TestUpdateFallsBackWhenProcessCleanupTimesOut(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		resetAgentProcessesForTest(t)
+		ctx, finish, ok := agentProcesses.begin(context.Background())
+		if !ok {
+			t.Fatal("process registration failed")
+		}
+		defer finish()
+		originalExec, originalExit := execUpdatedBinary, exitUpdatedProcess
+		defer func() { execUpdatedBinary, exitUpdatedProcess = originalExec, originalExit }()
+		execUpdatedBinary = func(string, []string, []string) error {
+			t.Error("exec while a process is still running")
+			return nil
+		}
+		var exits []int
+		exitUpdatedProcess = func(code int) { exits = append(exits, code) }
+		exitAfterUpdate()
+		if ctx.Err() == nil || !reflect.DeepEqual(exits, []int{1}) {
+			t.Errorf("shutdown timeout: err=%v exits=%v", ctx.Err(), exits)
+		}
+	})
 }
