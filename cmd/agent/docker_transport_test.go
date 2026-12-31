@@ -4,7 +4,6 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"strings"
 	"testing"
 	"time"
 
@@ -15,8 +14,9 @@ import (
 
 type dockerStreamStub struct {
 	pb.NezhaService_RequestTaskClient
-	queue []*pb.Task
-	sent  string
+	queue   []*pb.Task
+	sent    string
+	payload []byte
 }
 
 func (f *dockerStreamStub) Recv() (*pb.Task, error) {
@@ -24,7 +24,11 @@ func (f *dockerStreamStub) Recv() (*pb.Task, error) {
 	f.queue = f.queue[1:]
 	return v, nil
 }
-func (f *dockerStreamStub) Send(r *pb.TaskResult) error { f.sent = r.Data; return nil }
+func (f *dockerStreamStub) Send(r *pb.TaskResult) error {
+	f.sent = r.Data
+	f.payload = r.Payload
+	return nil
+}
 
 func TestDockerStreamPassThrough(t *testing.T) {
 	f := &dockerStreamStub{queue: []*pb.Task{{Type: dockerReportV2}, {Type: dockerReportV2}, {Type: model.TaskTypeCommand}, {Type: dockerReportV2, Id: 45}, {Type: 999}}}
@@ -40,10 +44,11 @@ func TestDockerStreamPassThrough(t *testing.T) {
 	}
 	d.pulse.Store(&dockerPulse{seq: 7, checked: time.Now()})
 	for _, v := range []struct {
-		typ      uint64
-		in, want string
-	}{{model.TaskTypeKeepalive, "native", "native"}, {model.TaskTypeCommand, "", ""}, {model.TaskTypeKeepalive, "", "7:"}} {
-		if err := s.Send(&pb.TaskResult{Type: v.typ, Data: v.in}); err != nil || !strings.HasPrefix(f.sent, v.want) || v.want == "" && f.sent != "" {
+		typ         uint64
+		in          string
+		wantPayload bool
+	}{{model.TaskTypeKeepalive, "native", false}, {model.TaskTypeCommand, "", false}, {model.TaskTypeKeepalive, "", true}} {
+		if err := s.Send(&pb.TaskResult{Type: v.typ, Data: v.in}); err != nil || f.sent != v.in || (len(f.payload) > 0) != v.wantPayload {
 			t.Fatal(f.sent, err)
 		}
 	}
@@ -52,7 +57,7 @@ func TestDockerStreamFallback(t *testing.T) {
 	socket := filepath.Join(t.TempDir(), "mock")
 	for _, header := range []metadata.MD{
 		nil, metadata.Pairs("nezha-docker-control", "1"),
-		metadata.Pairs(dockerCapability, "1", dockerCapability, "1"),
+		metadata.Pairs(dockerCapability, "2", dockerCapability, "2"),
 		metadata.Pairs(dockerCapability, "3"),
 	} {
 		o := dockerOffer{socket: socket, header: header}
@@ -73,7 +78,7 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 	publishRuntimeConfig(model.AgentConfig{})
 	t.Setenv("NDM_DOCKER_PROXY", "")
 	t.Setenv("NDM_DOCKER_SOCKET", "/tmp/lab.sock")
-	o := dockerOffer{protected: true, socket: "/tmp/lab.sock", header: metadata.Pairs("nezha-docker-control", "1", dockerCapability, "1")}
+	o := dockerOffer{protected: true, socket: "/tmp/lab.sock", header: metadata.Pairs("nezha-docker-control", "1", dockerCapability, "2")}
 	check := func(want bool) {
 		t.Helper()
 		md, _ := metadata.FromOutgoingContext(o.context(t.Context()))
@@ -108,7 +113,7 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 	if controlEnabled(o) || discoveryAccepted(o.header, o.socket) {
 		t.Fatal("missing Docker negotiation")
 	}
-	o.header.Set(dockerCapability, "1")
+	o.header.Set(dockerCapability, "2")
 	o.header.Delete("nezha-docker-control")
 	check(false)
 	o.header.Set("nezha-docker-control", "1")
@@ -125,7 +130,7 @@ func TestDockerAutomaticReadAndWriteSeparation(t *testing.T) {
 		t.Fatal("disabled commands must keep discovery")
 	}
 	t.Setenv("NDM_DOCKER_SOCKET", "tcp://localhost:2375")
-	if discoveryAccepted(metadata.Pairs(dockerCapability, "1"), discoverySocket()) {
+	if discoveryAccepted(metadata.Pairs(dockerCapability, "2"), discoverySocket()) {
 		t.Fatal("remote socket")
 	}
 }

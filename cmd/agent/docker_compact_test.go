@@ -1,10 +1,8 @@
 package main
 
 import (
-	"encoding/json"
 	"github.com/nezhahq/agent/pkg/dockerdiscovery"
 
-	"strings"
 	"testing"
 	"time"
 )
@@ -17,18 +15,17 @@ func TestDockerCompact(t *testing.T) {
 	rows := []dockerdiscovery.Container{a, b}
 	var s dockerSender
 	now := time.Now()
-	data := s.sample(rows, now, false).Data
-	if strings.Count(data, "repo:2") != 2 || rows[1] != b {
-		t.Fatal(data)
+	full := reportFrame(t, s.sample(rows, now, false))
+	if !full.Full || len(full.Rows) != 2 || rows[1] != b {
+		t.Fatal(full)
 	}
-	updated := b
-	updated.Health = "healthy"
-	data = s.sample([]dockerdiscovery.Container{a, updated}, now, false).Data
-	if !json.Valid([]byte(data)) || strings.Contains(data, "repo:2") {
-		t.Fatal(data)
+	b.Health = "healthy"
+	d := reportFrame(t, s.sample([]dockerdiscovery.Container{a, b}, now, false))
+	if len(d.Rows) != 0 || d.Edits[0].Health != "healthy" {
+		t.Fatal(d)
 	}
-	updated.Started = 1710000000
-	if !strings.Contains(s.sample([]dockerdiscovery.Container{a, updated}, now, false).Data, "1710000000") {
+	b.Started = 1710000000
+	if reportFrame(t, s.sample([]dockerdiscovery.Container{a, b}, now, false)).Edits[0].GetStarted() != b.Started {
 		t.Fatal("lost start")
 	}
 }

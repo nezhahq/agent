@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"io"
 	"net"
 	"net/http"
@@ -18,6 +17,7 @@ import (
 	pb "github.com/nezhahq/agent/proto"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"google.golang.org/protobuf/proto"
 )
 
 func TestDockerTransportLease(t *testing.T) {
@@ -78,13 +78,13 @@ func TestDockerStartEdits(t *testing.T) {
 	sample()
 	for _, stamp := range []int64{55, 0} {
 		row.Started = stamp
-		var f dockerFrame
-		if json.Unmarshal([]byte(sample().Data), &f) != nil || sample() != nil {
+		f := reportFrame(t, sample())
+		if sample() != nil {
 			t.Fatal("duplicate")
 		}
 
-		e := f.Edit["a"]
-		if e.Started == nil || *e.Started != stamp || f.Upsert != nil {
+		e := f.Edits[0]
+		if e.Started == nil || *e.Started != stamp || f.Rows != nil {
 			t.Fatal("edit")
 		}
 	}
@@ -101,7 +101,8 @@ func TestDockerRefillDoesNotRenewInventory(t *testing.T) {
 		go d.loop(ctx, mode, nil, func() []dockerdiscovery.Container { reads.Add(1); return []dockerdiscovery.Container{} }, func(*pb.TaskResult) error { return nil })
 		time.Sleep(299 * time.Second)
 		synctest.Wait()
-		if reads.Load() != 1 || fills.Load() != 299 || d.heartbeat(time.Now()) != "1:299:e" {
+		var beat pb.DockerHeartbeat
+		if reads.Load() != 1 || fills.Load() != 299 || proto.Unmarshal(d.heartbeat(time.Now()), &beat) != nil || beat.Sequence != 1 || beat.Age != 299 || beat.Polling {
 			t.Fatal(reads.Load(), fills.Load())
 		}
 		time.Sleep(time.Second)

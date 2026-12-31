@@ -21,6 +21,7 @@ import (
 )
 
 const MaxControl = 400 << 10
+const maxEditBytes = 64 << 10
 
 type DockerOperation struct {
 	File     int    `json:"file,omitempty"`
@@ -40,6 +41,12 @@ type DockerRequest struct {
 	Expires int64
 }
 type DockerReply struct {
+	Project  string   `json:"project,omitempty"`
+	Affected []string `json:"affected,omitempty"`
+	Removed  []string `json:"removed,omitempty"`
+	Added    []string `json:"added,omitempty"`
+	WorkDir  string   `json:"work_dir,omitempty"`
+	Service  string   `json:"service,omitempty"`
 	Files    []string `json:"files,omitempty"`
 	Replicas int      `json:"replicas,omitempty"`
 	YAML     string   `json:"yaml,omitempty"`
@@ -89,6 +96,7 @@ type inspection struct {
 		Health                        *struct{ Status string }
 	}
 	Config struct {
+		Env    []string
 		Image  string
 		Labels map[string]string
 	}
@@ -111,6 +119,7 @@ type change struct {
 	reason        string
 	projectOperation
 	pins map[string][]binding
+	run  *runSpec
 }
 
 type engine struct {
@@ -157,41 +166,41 @@ func (e engine) inspect(id string) (inspection, bool) {
 	return r, ok
 }
 
-func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed func() bool) string {
-	var in DockerRequest
+func (c *Controller) Handle(ctx context.Context, socket string, in DockerRequest, allowed func() bool) DockerReply {
 	reply := DockerReply{Code: "refused"}
-	done := func() string { b, _ := json.Marshal(reply); return string(b) }
 	now := time.Now()
-	if len(raw) > MaxControl || !utf8.ValidString(raw) || json.Unmarshal([]byte(raw), &in) != nil || len(in.Request) != 32 {
-		return done()
+	if len(in.Request) != 32 || !utf8.ValidString(in.YAML) {
+		return reply
 	}
 	reply.Request = in.Request
 	if !mutation.TryLock() {
 		reply.Code = "conflict"
-		return done()
+		return reply
 	}
 	defer mutation.Unlock()
 	if !filepath.IsAbs(socket) || !allowed() || ctx.Err() != nil || !inWindow(in.Expires, now) || !validID(in.ID) || len(in.Name) > 255 || !namePattern.MatchString(in.Name) {
 		c.plan = nil
-		return done()
+		return reply
 	}
 	plan := c.plan
 	c.plan = nil
 	token := in.Token
 	direct := in.Action == "start" || in.Action == "stop" || in.Action == "restart"
 	if direct && (token != "" || in.Confirm != "" || in.Old != 0 || in.Value != "") {
-		return done()
+		return reply
 	}
-	if in.Action == "compose" {
-		if in.File < 0 || in.File >= 64 || in.Value != "" || in.Old != 0 || len(in.YAML) > 65536 || ((in.YAML != "" || in.Revision != "" || token != "") && (!validID(in.Revision) || in.YAML == "")) {
-			return done()
+	edit := in.Action == "compose" || in.Action == "run"
+	if edit {
+		if in.Action == "run" && in.File != 0 || in.File < 0 || in.File >= 64 || in.Value != "" || in.Old != 0 || len(in.YAML) > maxEditBytes ||
+			(in.YAML != "" || in.Revision != "" || token != "") && (!validID(in.Revision) || in.YAML == "") {
+			return reply
 		}
 	} else if in.File != 0 || in.Revision != "" || in.YAML != "" || token != "" && in.Action == "delete" && in.Confirm != in.Name {
-		return done()
+		return reply
 	}
 	if token != "" && (plan == nil || plan.token != token || !now.Before(plan.until)) {
 		reply.Code = "conflict"
-		return done()
+		return reply
 	}
 	client := localClient(socket)
 	client.Timeout = 7 * time.Second
@@ -212,15 +221,18 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 				reply.Reason = "compose_unsafe"
 			}
 		}
-		return done()
+		return reply
 	}
 	if !allowed() || e.ctx.Err() != nil {
-		return done()
+		return reply
 	}
-	if in.Action == "compose" && in.YAML == "" {
-		reply.Files, reply.Replicas = x.names, x.replicas
-		reply.Code, reply.YAML, reply.Revision, reply.Compose = "source", string(x.beforeYAML), x.revision, true
-		return done()
+	if edit && in.YAML == "" {
+		reply.Code, reply.YAML, reply.Revision = "source", string(x.beforeYAML), x.revision
+		if x.compose {
+			reply.WorkDir, reply.Service = x.dir, x.service
+			reply.Files, reply.Replicas, reply.Compose = x.names, x.replicas, true
+		}
+		return reply
 	}
 	if !direct {
 		// Bind the operation and inspected state without retaining source text.
@@ -233,25 +245,30 @@ func (c *Controller) Handle(ctx context.Context, socket, raw string, allowed fun
 			rand.Read(b[:])
 			reply.Token = hex.EncodeToString(b[:])
 			c.plan = &proposal{token: reply.Token, until: time.Now().Add(30 * time.Second), digest: digest}
-			reply.Replicas = x.replicas
+			if in.Action == "compose" {
+				x.summary(&reply)
+			}
 			reply.Code, reply.Before, reply.After, reply.Compose = "preview", x.before, x.after, x.compose
-			return done()
+			return reply
 		}
 		if plan.digest != digest || !time.Now().Before(plan.until) {
 			reply.Code = "conflict"
-			return done()
+			return reply
 		}
 	}
 	if ctx.Err() != nil || !inWindow(in.Expires, time.Now()) {
 		reply.Code = "conflict"
-		return done()
+		return reply
 	}
 	// A lost stream must not cancel verification or recovery after admission.
 	work, cancel := context.WithTimeout(context.WithoutCancel(ctx), 36*time.Second)
 	defer cancel()
 	e.ctx = work
 	reply.Code = x.apply(e)
-	return done()
+	if in.Action == "compose" && reply.Code == "done" {
+		x.summary(&reply)
+	}
+	return reply
 }
 func inWindow(expires int64, now time.Time) bool {
 	return expires > now.Unix() && expires <= now.Unix()+12
@@ -272,7 +289,7 @@ func (x *change) prepare(e engine) bool {
 	x.info, x.before = r, r.State.Status
 	h := r.HostConfig
 	running := x.before == "running"
-	if x.Action != "compose" && !running && x.before != "exited" {
+	if x.Action != "compose" && !running && x.before != "exited" && x.before != "created" {
 		return false
 	}
 	switch x.Action {
@@ -287,6 +304,9 @@ func (x *change) prepare(e engine) bool {
 	if x.Action == "compose" {
 		return x.compose && x.project(e)
 	}
+	if x.before == "created" {
+		return false
+	}
 	if x.Action == "delete" {
 		x.after = "removed"
 		return !running
@@ -295,6 +315,8 @@ func (x *change) prepare(e engine) bool {
 		return false
 	}
 	switch x.Action {
+	case "run":
+		return x.prepareRun(e)
 	case "policy":
 		x.before = h.RestartPolicy.Name
 		if h.RestartPolicy.MaximumRetryCount != 0 || !slices.Contains([]string{"no", "always", "unless-stopped", "on-failure"}, x.Value) {
@@ -330,17 +352,21 @@ func (x *change) prepare(e engine) bool {
 
 // Recreating a standalone container needs more information than lifecycle
 // actions. Replay the original HostConfig only for reproducible bindings.
-func (r inspection) remap(old, next string) map[string][]binding {
+func (r inspection) replayable() bool {
 	h := r.HostConfig
 	if h.AutoRemove || h.Privileged || h.PublishAllPorts || h.PidMode != "" || h.UTSMode != "" || h.IpcMode == "host" || strings.HasPrefix(h.IpcMode, "container:") ||
 		len(h.CapAdd)+len(h.Devices)+len(h.DeviceRequests)+len(h.VolumesFrom)+len(h.Links)+len(h.SecurityOpt) > 0 ||
 		h.Runtime != "" && h.Runtime != "runc" || !strings.HasPrefix(r.Image, "sha256:") || !validID(r.Image[7:]) {
-		return nil
+		return false
 	}
-	net, ok := r.NetworkSettings.Networks["bridge"]
-	if !ok || len(r.NetworkSettings.Networks) != 1 || h.NetworkMode != "bridge" && h.NetworkMode != "default" ||
+	mode := h.NetworkMode
+	if mode == "default" {
+		mode = "bridge"
+	}
+	net, ok := r.NetworkSettings.Networks[mode]
+	if !ok || len(r.NetworkSettings.Networks) != 1 || !slices.Contains([]string{"bridge", "host", "none"}, mode) ||
 		len(net.Aliases)+len(net.Links) > 0 || len(net.IPAMConfig) > 0 && string(net.IPAMConfig) != "null" {
-		return nil
+		return false
 	}
 	// Implicit (anonymous) volumes would acquire a new identity on create.
 	for _, m := range r.Mounts {
@@ -353,9 +379,16 @@ func (r inspection) remap(old, next string) map[string][]binding {
 			named = named || spec.Type == "volume" && spec.Target == m.Destination && spec.Source == m.Name
 		}
 		if m.Type != "volume" || m.Name == "" || !named {
-			return nil
+			return false
 		}
 	}
+	return true
+}
+func (r inspection) remap(old, next string) map[string][]binding {
+	if !r.replayable() || (r.HostConfig.NetworkMode != "bridge" && r.HostConfig.NetworkMode != "default") {
+		return nil
+	}
+	h := r.HostConfig
 	// One host port can represent both IPv4 and IPv6 on the same target.
 	// The wire selector cannot distinguish different targets with that number.
 	pins := make(map[string][]binding, len(h.PortBindings))
@@ -460,10 +493,13 @@ func (e engine) remove(id, name string) bool {
 	// Lost acknowledgement. Only a definite absence resolves it.
 	return e.request("GET", "/containers/"+id+"/json", nil, nil) == http.StatusNotFound
 }
-func (e engine) update(id string, value policy) (bool, bool) {
+func (e engine) update(id string, value policy) int {
 	var response struct{ Warnings []string }
 	status := e.request("POST", "/containers/"+id+"/update", map[string]policy{"RestartPolicy": value}, &response)
-	return status == http.StatusOK && len(response.Warnings) == 0, status != 0
+	if len(response.Warnings) > 0 {
+		return 0
+	}
+	return status
 }
 
 func (x *change) apply(e engine) string {
@@ -480,6 +516,11 @@ func (x *change) apply(e engine) string {
 	switch x.Action {
 	case "compose":
 		return x.deploy(e, recovery)
+	case "run":
+		if x.run == nil {
+			return x.update(e, recovery, running)
+		}
+		fallthrough
 	case "port":
 		return x.replace(e, recovery)
 	case "policy":
@@ -516,27 +557,30 @@ func (x *change) apply(e engine) string {
 
 func (x *change) update(e, recovery engine, running bool) string {
 	original, updated := x.info.HostConfig.RestartPolicy, policy{Name: x.Value}
-	applied, answered := e.update(x.ID, updated)
-	if applied {
-		switch e.verify(x.ID, x.Name, running, &updated) {
-		case verified:
-			return "done"
-		case pending:
-			return "uncertain"
-		}
+	// A matching inspect does not identify the writer. Never undo someone
+	// else's update after a rejection or a lost acknowledgement.
+	status := e.update(x.ID, updated)
+	if status == http.StatusConflict {
+		return "conflict"
 	}
-	// A concurrent policy edit or a lost reply is not permission to
-	// unconditionally overwrite the current value with our preview.
+	if status != http.StatusOK {
+		return "uncertain"
+	}
+	switch e.verify(x.ID, x.Name, running, &updated) {
+	case verified:
+		return "done"
+	case pending:
+		return "uncertain"
+	}
 	r, ok := recovery.inspect(x.ID)
 	if !ok || r.Name != "/"+x.Name || r.State.Status != x.info.State.Status {
 		return "uncertain"
 	}
 	if r.HostConfig.RestartPolicy == updated {
-		if restored, _ := recovery.update(x.ID, original); !restored {
+		if recovery.update(x.ID, original) != http.StatusOK {
 			return "uncertain"
 		}
-	} else if !answered || r.HostConfig.RestartPolicy != original {
-		// After a timeout the original value might still change underneath us.
+	} else if r.HostConfig.RestartPolicy != original {
 		return "uncertain"
 	}
 	if recovery.verify(x.ID, x.Name, running, &original) == verified {
@@ -553,31 +597,60 @@ func (x *change) replace(e, recovery engine) string {
 	}
 	pins := x.pins
 	host["PortBindings"], _ = json.Marshal(pins)
-	config["Image"], _ = json.Marshal(x.info.Image)
+	newName := x.Name
+	if x.run != nil {
+		newName = x.run.Name
+		x.run.configure(config, host)
+	} else {
+		config["Image"], _ = json.Marshal(x.info.Image)
+	}
 	config["HostConfig"], _ = json.Marshal(host)
 	matches := func(r inspection, name string, want map[string][]binding) bool {
 		return r.Name == "/"+name && r.Image == x.info.Image && reflect.DeepEqual(r.HostConfig.PortBindings, want) &&
 			r.HostConfig.ReadonlyRootfs == x.info.HostConfig.ReadonlyRootfs && r.HostConfig.NetworkMode == x.info.HostConfig.NetworkMode &&
 			len(r.Mounts) == len(x.info.Mounts) && !slices.ContainsFunc(x.info.Mounts, func(m mount) bool { return !slices.Contains(r.Mounts, m) })
 	}
-	if !e.stop(x.ID, x.Name) {
+	matchesNext := func(r inspection) bool {
+		if x.run == nil {
+			return matches(r, newName, pins)
+		}
+		return x.run.matches(r)
+	}
+	running := x.info.State.Status == "running"
+	if running && !e.stop(x.ID, x.Name) {
 		return "uncertain"
 	}
-	rename := func(client engine, name string) bool {
-		return client.action(x.ID, "rename?name="+url.QueryEscape(name))
-	}
-	renamed := rename(e, backup)
+	renamed := e.action(x.ID, "rename?name="+url.QueryEscape(backup))
 	var next struct {
 		ID       string
 		Warnings []string
 	}
 	if renamed {
-		status := e.request("POST", "/containers/create?name="+url.QueryEscape(x.Name), config, &next)
+		status := e.request("POST", "/containers/create?name="+url.QueryEscape(newName), config, &next)
 		if status == 0 {
 			return "uncertain"
 		}
 		if status >= 200 && status < 300 {
 			if !validID(next.ID) || next.ID == x.ID {
+				return "uncertain"
+			}
+			if x.run != nil {
+				created, ok := e.inspect(next.ID)
+				if !ok || created.Name != "/"+newName || created.State.Status != "created" {
+					return "uncertain"
+				}
+				if !matchesNext(created) {
+					if !recovery.remove(next.ID, newName) {
+						return "uncertain"
+					}
+					return x.restore(recovery, backup, running, matches)
+				}
+			}
+			if !running && len(next.Warnings) == 0 {
+				r, ok := e.inspect(next.ID)
+				if ok && r.State.Status == "created" && matchesNext(r) && e.remove(x.ID, backup) {
+					return "done"
+				}
 				return "uncertain"
 			}
 			if len(next.Warnings) == 0 {
@@ -587,13 +660,13 @@ func (x *change) replace(e, recovery engine) string {
 				}
 			}
 			if len(next.Warnings) == 0 && status >= 200 && status < 300 {
-				switch e.verify(next.ID, x.Name, true, nil) {
+				switch e.verify(next.ID, newName, true, nil) {
 				case pending:
 					return "uncertain"
 				case verified:
 					verifiedNext := func(client engine) bool {
 						r, ok := client.inspect(next.ID)
-						return ok && healthy(r) && matches(r, x.Name, pins)
+						return ok && healthy(r) && matchesNext(r)
 					}
 					if verifiedNext(e) && e.remove(x.ID, backup) && verifiedNext(recovery) {
 						return "done"
@@ -602,24 +675,30 @@ func (x *change) replace(e, recovery engine) string {
 				}
 			}
 			r, ok := recovery.inspect(next.ID)
-			if !ok || !matches(r, x.Name, pins) {
+			if !ok || !matchesNext(r) {
 				return "uncertain"
 			}
-			if r.State.Status == "running" && !recovery.stop(next.ID, x.Name) || !recovery.remove(next.ID, x.Name) {
+			if r.State.Status == "running" && !recovery.stop(next.ID, newName) || !recovery.remove(next.ID, newName) {
 				return "uncertain"
 			}
 		}
 	}
+	return x.restore(recovery, backup, running, matches)
+}
+func (x *change) restore(recovery engine, backup string, running bool, matches func(inspection, string, map[string][]binding) bool) string {
 	r, ok := recovery.inspect(x.ID)
 	if !ok || r.State.Status != "exited" {
 		return "uncertain"
 	}
 	if matches(r, backup, x.info.HostConfig.PortBindings) {
-		if !rename(recovery, x.Name) {
+		if !recovery.action(x.ID, "rename?name="+url.QueryEscape(x.Name)) {
 			return "uncertain"
 		}
 	} else if !matches(r, x.Name, x.info.HostConfig.PortBindings) {
 		return "uncertain"
+	}
+	if !running {
+		return "reverted"
 	}
 	if recovery.action(x.ID, "start") && recovery.verify(x.ID, x.Name, true, nil) == verified {
 		r, ok = recovery.inspect(x.ID)

@@ -29,6 +29,7 @@ type projectOperation struct {
 	files                             []*projectFile
 	names                             []string
 	originalReplicas                  replicas
+	verifiedReplicas                  replicas
 	overrideScale                     int
 	replicas                          int
 	docker, dir, name, service, paths string
@@ -105,7 +106,28 @@ func (p *projectOperation) targetCount(ctx context.Context) int {
 	return p.overrideScale
 }
 
-type replicas map[string]string // Engine ID to state, including stopped replicas.
+type replicas map[string]struct{ name, state string } // Engine ID to member, including stopped replicas.
+
+// A replacement can change ID while retaining the same monitored name.
+// Only a verified deployment can retire names from the original service.
+func (p *projectOperation) summary(reply *DockerReply) {
+	reply.Project, reply.Service, reply.Replicas = p.name, p.service, p.replicas
+	reply.Compose = true
+	after := make(map[string]bool, len(p.verifiedReplicas))
+	for _, member := range p.verifiedReplicas {
+		after[member.name] = true
+	}
+	for _, member := range p.originalReplicas {
+		reply.Affected = append(reply.Affected, member.name)
+		if p.verifiedReplicas != nil && !after[member.name] {
+			reply.Removed = append(reply.Removed, member.name)
+		}
+		delete(after, member.name)
+	}
+	slices.Sort(reply.Affected)
+	slices.Sort(reply.Removed)
+	reply.Added = slices.Sorted(maps.Keys(after))
+}
 
 // Use the real service members, including stopped replicas. Exclude one-offs.
 // Ambiguous projects or duplicate replica numbers may indicate an in-flight
@@ -113,12 +135,14 @@ type replicas map[string]string // Engine ID to state, including stopped replica
 func (p *projectOperation) members(e engine, hash string) replicas {
 	var rows []struct {
 		ID, State string
+		Names     []string
 		Labels    map[string]string
 	}
 	if !e.call("GET", "/containers/json?all=1", nil, &rows) {
 		return nil
 	}
-	seen := map[string]bool{}
+	seen := map[int]bool{}
+	names := map[string]bool{}
 	ids := replicas{}
 	for _, r := range rows {
 		l := r.Labels
@@ -134,11 +158,15 @@ func (p *projectOperation) members(e engine, hash string) replicas {
 		n := l[compose+"container-number"]
 		number, err := strconv.Atoi(n)
 		_, duplicate := ids[r.ID]
-		if err != nil || number < 1 || seen[n] || duplicate || !validID(r.ID) || l[compose+"config-hash"] != hash {
+		if err != nil || number < 1 || seen[number] || duplicate || !validID(r.ID) || l[compose+"config-hash"] != hash || len(r.Names) == 0 || len(ids) >= 512 {
 			return nil
 		}
-		seen[n] = true
-		ids[r.ID] = r.State
+		name := strings.TrimPrefix(r.Names[0], "/")
+		if len(name) > 255 || !namePattern.MatchString(name) || names[name] {
+			return nil
+		}
+		seen[number], names[name] = true, true
+		ids[r.ID] = struct{ name, state string }{name, r.State}
 	}
 	return ids
 }
@@ -197,13 +225,13 @@ func (x *change) project(e engine) bool {
 	x.paths, x.dir = l[compose+"project.config_files"], l[compose+"project.working_dir"]
 	old := l[compose+"config-hash"]
 	x.reason = "compose_labels"
-	if !projectName.MatchString(x.name) || !namePattern.MatchString(x.service) || !strings.EqualFold(l[compose+"oneoff"], "false") || !validID(old) || x.paths == "" || x.dir == "" {
+	if len(x.name) > 255 || len(x.service) > 255 || !projectName.MatchString(x.name) || !namePattern.MatchString(x.service) || !strings.EqualFold(l[compose+"oneoff"], "false") || !validID(old) || x.paths == "" || x.dir == "" {
 		return false
 	}
 	x.reason = "compose_mismatch"
 	x.originalReplicas = x.members(e, old)
 	x.replicas = len(x.originalReplicas)
-	if _, member := x.originalReplicas[x.ID]; !member || !e.allowed() {
+	if x.originalReplicas[x.ID].name != x.Name || !e.allowed() {
 		return false
 	}
 	x.reason = "compose_path"
@@ -239,7 +267,7 @@ func (x *change) project(e engine) bool {
 		return false
 	}
 	x.replicas = x.targetCount(e.ctx)
-	if x.replicas < 1 {
+	if x.replicas < 1 || x.replicas > 512 {
 		return false
 	}
 	x.resolved = x.hash(e.ctx, x.file.after)
@@ -268,8 +296,8 @@ func (p *projectOperation) up(e engine, count int) bool {
 }
 
 func (rows replicas) running(count int) bool {
-	for _, state := range rows {
-		if state != "running" {
+	for _, member := range rows {
+		if member.state != "running" {
 			return false
 		}
 	}
@@ -292,6 +320,7 @@ func (x *change) deploy(e, recovery engine) string {
 		return "uncertain"
 	}
 	if ok && rows.running(p.replicas) {
+		p.verifiedReplicas = rows
 		return "done"
 	}
 

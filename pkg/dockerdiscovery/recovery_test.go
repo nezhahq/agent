@@ -80,22 +80,31 @@ func TestControlHealthWindow(t *testing.T) {
 }
 
 func TestControlLostUpdateDoesNotClobber(t *testing.T) {
-	for _, observed := range []string{"no", "on-failure"} {
+	for _, tc := range []struct {
+		status         int
+		observed, want string
+	}{{0, "no", "uncertain"}, {0, "on-failure", "uncertain"}, {0, "always", "uncertain"}, {409, "always", "conflict"}} {
 		id := strings.Repeat("a", 64)
 		x := change{DockerOperation: DockerOperation{Action: "policy", Value: "always", Name: "web", ID: id}}
 		x.info.HostConfig.RestartPolicy.Name = "no"
 		x.info.State.Status = "exited"
 		calls := 0
+		observed := "no"
 		h := scriptedEngine(func(r *http.Request) (int, any) {
 			if r.Method == "POST" {
 				calls++
-				return 0, nil
+				if calls == 1 {
+					observed = tc.observed // A second writer completed this change.
+					return tc.status, nil
+				}
+				observed = "no"
+				return http.StatusOK, struct{}{}
 			}
 			return 200, map[string]any{"Id": id, "Name": "/web", "State": map[string]string{"Status": "exited"}, "HostConfig": map[string]policy{"RestartPolicy": {Name: observed}}}
 		})
 		result := x.apply(engine{&http.Client{Transport: h}, t.Context(), func() bool { return true }})
-		if result != "uncertain" || calls != 1 {
-			t.Fatal(result, calls)
+		if result != tc.want || calls != 1 || observed != tc.observed {
+			t.Fatal(tc, result, calls, observed)
 		}
 	}
 }

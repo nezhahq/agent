@@ -33,11 +33,10 @@ func TestControlAdmission(t *testing.T) {
 	var c Controller
 	q := DockerRequest{DockerOperation: DockerOperation{ID: id, Name: "example", Action: "delete"}, Request: strings.Repeat("b", 32), Expires: time.Now().Unix() + 7}
 	send := func(allow bool, want string) string {
-		raw, _ := json.Marshal(q)
-		got := c.Handle(t.Context(), socket, string(raw), func() bool { return allow })
-		var reply DockerReply
-		if json.Unmarshal([]byte(got), &reply) != nil || reply.Code != want || strings.Contains(got, "PRIVATE") {
-			t.Fatal(got, want)
+		reply := c.Handle(t.Context(), socket, q, func() bool { return allow })
+		got, _ := json.Marshal(reply)
+		if reply.Code != want || strings.Contains(string(got), "PRIVATE") {
+			t.Fatal(reply, want)
 		}
 		return reply.Token
 	}

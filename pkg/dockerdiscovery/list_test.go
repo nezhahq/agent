@@ -40,6 +40,14 @@ func TestDockerRejectUnsafeResponses(t *testing.T) {
 	}
 }
 
+func TestDockerCapacity(t *testing.T) {
+	for _, body := range []string{"[]" + strings.Repeat(" ", maxBody), "[" + strings.Repeat("{},", 512) + "{}]"} {
+		if _, err := decode(strings.NewReader(body)); err != ErrLimit || EngineDown(err, false) {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestDockerRedirect(t *testing.T) {
 	socket := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/containers/json" {

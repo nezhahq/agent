@@ -23,29 +23,29 @@ func directSocket() (string, bool) {
 
 // When selected, an absent or invalid proxy never falls back to a raw socket.
 func discoverySocket() string {
+	if loadRuntimeConfig().DisableDocker {
+		return ""
+	}
 	if socket, ok := os.LookupEnv("NDM_DOCKER_PROXY"); ok {
 		return socket
 	}
 	local, explicit := directSocket()
-	if explicit {
+	// Negotiate even if Docker starts later. Watch and List already retry
+	// the selected socket with independent, capped exponential backoff.
+	if explicit || runtime.GOOS == "linux" {
 		return local
-	}
-	if runtime.GOOS == "linux" {
-		if st, err := os.Stat(local); err == nil && st.Mode()&os.ModeSocket != 0 {
-			return local
-		}
 	}
 	return ""
 }
 
 func discoveryOffer(ctx context.Context, socket string) context.Context {
 	if filepath.IsAbs(socket) {
-		return metadata.AppendToOutgoingContext(ctx, dockerCapability, "1")
+		return metadata.AppendToOutgoingContext(ctx, dockerCapability, "2")
 	}
 	return ctx
 }
 
 func discoveryAccepted(header metadata.MD, socket string) bool {
 	v := header.Get(dockerCapability)
-	return filepath.IsAbs(socket) && len(v) == 1 && v[0] == "1"
+	return filepath.IsAbs(socket) && len(v) == 1 && v[0] == "2"
 }

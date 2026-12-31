@@ -140,7 +140,7 @@ func (f *projectFile) read() []byte {
 	defer in.Close()
 	info, err := in.Stat()
 	if err != nil || !info.Mode().IsRegular() || info.Mode()&^0244 != 0400 || !f.readOnly && info.Mode()&0200 == 0 ||
-		info.Size() > 65536 || f.source != nil && !sameProjectSource(f.source, info) {
+		info.Size() > maxEditBytes || f.source != nil && !sameProjectSource(f.source, info) {
 		return nil
 	}
 	src := info.Sys().(*syscall.Stat_t)
@@ -198,7 +198,7 @@ func (f *projectFile) swap(undo bool) bool {
 		}
 		f.lock = dir
 	}
-	if len(next) == 0 || len(next) > 65536 || !f.matches(old) {
+	if len(next) == 0 || len(next) > maxEditBytes || !f.matches(old) {
 		return false
 	}
 	dirfd, name := int(f.lock.Fd()), ".ndm-"+rand.Text()

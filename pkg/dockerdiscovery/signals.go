@@ -23,9 +23,12 @@ type signalState struct {
 	restarts                 string
 	started                  int64
 	last                     int64
+	seq                      uint64
 }
 type Signals struct {
 	mu        sync.Mutex
+	seq       uint64
+	overflow  bool
 	byID      map[string]signalState
 	connected bool
 	parked    func()
@@ -78,7 +81,11 @@ func (s *Signals) record(e signalEvent, now time.Time) {
 		s.byID = map[string]signalState{}
 	}
 	v, ok := s.byID[id]
-	if !ok && len(s.byID) >= 512 || e.TimeNano <= v.last {
+	if !ok && len(s.byID) >= 512 {
+		s.overflow = true
+		return
+	}
+	if e.TimeNano <= v.last {
 		return
 	}
 	switch e.Action {
@@ -118,6 +125,8 @@ func (s *Signals) record(e signalEvent, now time.Time) {
 		return
 	}
 	v.last = e.TimeNano
+	s.seq++
+	v.seq = s.seq
 	s.byID[id] = v
 }
 
@@ -152,7 +161,7 @@ func (s *Signals) subscribed() {
 func (s *Signals) Invalidate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.byID, s.starts = nil, nil
+	s.byID, s.starts, s.overflow = nil, nil, false
 }
 func (s *Signals) disconnected() {
 	s.mu.Lock()
@@ -163,16 +172,28 @@ func (s *Signals) disconnected() {
 	}
 	s.byID, s.starts, s.connected = nil, nil, false
 }
-func (s *Signals) Apply(rows []Container) {
+func (s *Signals) Sequence() uint64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.seq
+}
+
+// A scan can only retire observations that already existed before List.
+// A newer lifecycle event has also queued a fresh scan.
+func (s *Signals) ApplySince(rows []Container, cutoff uint64) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.overflow {
+		s.byID, s.starts, s.overflow = nil, nil, false
+		return false
+	}
 	if len(s.byID) == 0 && len(s.starts) == 0 {
 		for i := range rows {
 			rows[i].Started = 0
 			rows[i].Crash = false
 			rows[i].Restarts = ""
 		}
-		return
+		return true
 	}
 	alive := make(map[string]bool, len(rows))
 	for i, r := range rows {
@@ -183,7 +204,7 @@ func (s *Signals) Apply(rows []Container) {
 		rows[i].Restarts = v.restarts
 		if r.State == "running" && v.started > 0 && v.started >= r.Created && v.started <= time.Now().Unix() {
 			rows[i].Started = v.started
-		} else if v.started != 0 {
+		} else if v.started != 0 && v.seq <= cutoff {
 			v.started = 0
 			s.byID[r.ID] = v
 		}
@@ -193,9 +214,10 @@ func (s *Signals) Apply(rows []Container) {
 			rows[i].Started = e.started
 		}
 	}
-	for id := range s.byID {
-		if !alive[id] {
+	for id, v := range s.byID {
+		if !alive[id] && v.seq <= cutoff {
 			delete(s.byID, id)
 		}
 	}
+	return true
 }

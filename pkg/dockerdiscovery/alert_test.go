@@ -7,6 +7,46 @@ import (
 	"time"
 )
 
+func (s *Signals) Apply(rows []Container) { s.ApplySince(rows, s.Sequence()) }
+
+func TestScanAndCrashOrdering(t *testing.T) {
+	for _, before := range []bool{false, true} {
+		var s Signals
+		a, b := strings.Repeat("a", 64), strings.Repeat("b", 64)
+		listed, release, done := make(chan struct{}), make(chan struct{}), make(chan struct{})
+		go func() {
+			defer close(done)
+			cutoff := s.Sequence()
+			rows := []Container{{ID: a, State: "running"}}
+			close(listed)
+			<-release
+			s.ApplySince(rows, cutoff)
+		}()
+		<-listed
+		if before {
+			close(release)
+			<-done
+		}
+		for i, action := range []string{"create", "start", "die"} {
+			now := time.Unix(100+int64(i), 0)
+			s.observeAt([]byte(fmt.Sprintf(`{"Type":"container","Action":%q,"Actor":{"ID":%q,"Attributes":{"exitCode":"1"}},"timeNano":%d}`, action, b, now.UnixNano())), now)
+		}
+		if !before {
+			close(release)
+			<-done
+		}
+		rows := []Container{{ID: b, State: "exited"}}
+		s.Apply(rows)
+		if !rows[0].Crash {
+			t.Fatalf("scan applied before crash=%t: lost exit", before)
+		}
+		s.Apply(nil)
+		if len(s.byID) != 0 {
+			t.Fatal("subsequent scan did not retire the event")
+		}
+	}
+}
+
 func TestAlertEvidence(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	rows := []Container{{ID: id, State: "exited"}}

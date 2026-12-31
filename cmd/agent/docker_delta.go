@@ -2,23 +2,23 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"os"
-	"strconv"
 	"sync/atomic"
 	"time"
 
 	"github.com/nezhahq/agent/pkg/dockerdiscovery"
 	pb "github.com/nezhahq/agent/proto"
+	"google.golang.org/protobuf/proto"
 )
 
 type dockerSession struct {
-	resumed, engineDown bool
-	refill              func(*dockerSender) (dockerFrame, bool)
-	startRetry          time.Duration
-	ops                 chan string
-	resync              chan struct{}
-	pulse               atomic.Pointer[dockerPulse]
+	resumed    bool
+	failure    string
+	refill     func(*dockerSender) (dockerFrame, bool)
+	startRetry time.Duration
+	ops        chan *pb.DockerCommand
+	resync     chan struct{}
+	pulse      atomic.Pointer[dockerPulse]
 }
 type dockerPulse struct {
 	seq     uint64
@@ -28,33 +28,21 @@ type dockerPulse struct {
 
 // Reuse the existing task keepalive. Send an elapsed duration instead of
 // assuming the dashboard and agent clocks are synchronized.
-func (d *dockerSession) heartbeat(now time.Time) string {
+func (d *dockerSession) heartbeat(now time.Time) []byte {
 	p := d.pulse.Load()
 	if p == nil {
-		return ""
+		return nil
 	}
-	mode := "e"
-	if p.polling {
-		mode = "p"
-	}
-	return strconv.FormatUint(p.seq, 10) + ":" + strconv.FormatInt(max(0, int64(now.Sub(p.checked)/time.Second)), 10) + ":" + mode
+	data, _ := proto.Marshal(&pb.DockerHeartbeat{Sequence: p.seq, Age: uint32(max(0, now.Sub(p.checked)/time.Second)), Polling: p.polling})
+	return data
 }
 
-type dockerEdit struct {
-	Started *int64 `json:"t,omitempty"`
-	Name    string `json:"n"`
-	State   string `json:"s"`
-	Health  string `json:"h,omitempty"`
-}
 type dockerFrame struct {
-	Epoch   uint64                       `json:"e,omitempty"`
-	Sampled int64                        `json:"l,omitempty"`
-	Edit    map[string]dockerEdit        `json:"j,omitempty"`
-	Full    *[]dockerdiscovery.Container `json:"f,omitempty"`
-	Upsert  []dockerdiscovery.Container  `json:"u,omitempty"`
-	Remove  []string                     `json:"d,omitempty"`
+	Edit   []*pb.DockerEdit
+	Full   *[]dockerdiscovery.Container
+	Upsert []dockerdiscovery.Container
+	Remove []string
 }
-
 type dockerSender struct {
 	epoch, seq uint64
 	last       []dockerdiscovery.Container
@@ -63,7 +51,7 @@ type dockerSender struct {
 }
 
 func (s *dockerSender) change(frame *dockerFrame, prev, r dockerdiscovery.Container) {
-	edit := dockerEdit{Name: r.Name, State: r.State, Health: r.Health}
+	edit := &pb.DockerEdit{Id: r.ID, Name: r.Name, State: r.State, Health: r.Health}
 	prev.Name, prev.State, prev.Health = r.Name, r.State, r.Health
 	if prev.Started != r.Started {
 		stamp := r.Started
@@ -71,10 +59,7 @@ func (s *dockerSender) change(frame *dockerFrame, prev, r dockerdiscovery.Contai
 		prev.Started = stamp
 	}
 	if prev == r {
-		if frame.Edit == nil {
-			frame.Edit = make(map[string]dockerEdit)
-		}
-		frame.Edit[r.ID] = edit
+		frame.Edit = append(frame.Edit, edit)
 		return
 	}
 	frame.Upsert = append(frame.Upsert, r)
@@ -93,7 +78,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 				budget -= len(r.Ports)
 			}
 		}
-		if s.last == nil || force || now.Sub(s.fullAt) >= time.Hour {
+		if s.last == nil || s.failed || force || now.Sub(s.fullAt) >= time.Hour {
 			frame.Full = &rows
 		} else {
 			byID := make(map[string]int, len(s.last))
@@ -111,7 +96,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 			for id := range byID {
 				frame.Remove = append(frame.Remove, id)
 			}
-			if len(frame.Remove)+len(frame.Upsert)+len(frame.Edit) == 0 && !s.failed {
+			if len(frame.Remove)+len(frame.Upsert)+len(frame.Edit) == 0 {
 				return nil
 			}
 		}
@@ -121,23 +106,14 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Container, now time.Time) *pb.TaskResult {
 	var data []byte
 	if rows != nil {
-		// Include a clock reference only in reports carrying start times or event evidence.
-		for _, row := range rows {
-			if row.Started != 0 || row.Restarts != "" || row.Crash {
-				frame.Sampled = now.Unix()
-				if frame.Full == nil && len(frame.Remove)+len(frame.Upsert)+len(frame.Edit) == 0 {
-					frame.Full = &rows
-				}
-				break
-			}
+		report := &pb.DockerReport{Sampled: now.Unix(), Edits: frame.Edit, Removed: frame.Remove}
+		if frame.Full == nil {
+			report.Rows = dockerdiscovery.ReportRows(frame.Upsert)
+			data, _ = proto.Marshal(report)
 		}
-		if frame.Full != nil {
-			frame.Epoch = s.epoch
-		}
-		data, _ = json.Marshal(frame)
-		if len(data) > 512<<10 {
-			frame = dockerFrame{Full: &rows, Sampled: frame.Sampled, Epoch: s.epoch}
-			data, _ = json.Marshal(frame)
+		if frame.Full != nil || len(data) > 512<<10 {
+			frame.Full = &rows
+			data, _ = proto.Marshal(&pb.DockerReport{Full: true, Rows: dockerdiscovery.ReportRows(rows), Epoch: s.epoch, Sampled: now.Unix()})
 		}
 	}
 	if len(data) == 0 || len(data) > 512<<10 {
@@ -146,7 +122,14 @@ func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Containe
 		}
 		s.failed = true
 		s.seq++
-		return &pb.TaskResult{Type: dockerReportV2, Id: s.seq}
+		if s.epoch != 0 {
+			s.epoch = s.seq + 1
+		}
+		result := &pb.TaskResult{Type: dockerReportV2, Id: s.seq}
+		if rows != nil {
+			result.Payload, _ = proto.Marshal(&pb.DockerReport{Failure: "limit"})
+		}
+		return result
 	}
 	if frame.Full != nil {
 		s.fullAt = now
@@ -155,7 +138,7 @@ func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Containe
 
 	s.last = rows
 	s.failed = false
-	return &pb.TaskResult{Type: dockerReportV2, Id: s.seq, Successful: true, Data: string(data)}
+	return &pb.TaskResult{Type: dockerReportV2, Id: s.seq, Successful: true, Payload: data}
 }
 
 func (d *dockerSession) run(tasks *requestTaskSession, w *dockerWatch) {
@@ -173,14 +156,23 @@ func (d *dockerSession) run(tasks *requestTaskSession, w *dockerWatch) {
 		return f, ok
 	}
 	d.loop(ctx, w.mode, w.dirty, func() []dockerdiscovery.Container {
+		cutoff := signals.Sequence()
 		rows, err := dockerdiscovery.List(ctx, socket)
-		d.engineDown = dockerdiscovery.EngineDown(err, proxy)
+		d.failure = ""
+		if dockerdiscovery.EngineDown(err, proxy) {
+			d.failure = "engine"
+		} else if err == dockerdiscovery.ErrLimit {
+			d.failure = "limit"
+		}
 		if err != nil && ctx.Err() == nil {
 			signals.Invalidate()
 		}
 		if rows != nil {
 			d.startRetry = signals.Backfill(ctx, socket, proxy, rows)
-			signals.Apply(rows)
+			if !signals.ApplySince(rows, cutoff) {
+				d.failure = "limit"
+				return nil
+			}
 		}
 		return rows
 	}, tasks.Send)
@@ -191,7 +183,8 @@ func (d *dockerSession) run(tasks *requestTaskSession, w *dockerWatch) {
 // become removals, and subscriptions are restored independently.
 func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan struct{}, read func() []dockerdiscovery.Container, send func(*pb.TaskResult) error) {
 	var state dockerSender
-	var force, down bool
+	var force bool
+	var failure string
 	active := d.resumed
 	if !active {
 		select {
@@ -265,7 +258,7 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 			if !refill {
 				rows := read()
 				checked = time.Now()
-				if down != d.engineDown && rows == nil {
+				if failure != d.failure && rows == nil {
 					state.failed = false
 				}
 				result = state.sample(rows, checked, force)
@@ -278,9 +271,9 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 			if ctx.Err() != nil {
 				return
 			}
-			down = d.engineDown
-			if result != nil && !result.Successful && down {
-				result.Data = "engine"
+			failure = d.failure
+			if result != nil && !result.Successful && failure != "" {
+				result.Payload, _ = proto.Marshal(&pb.DockerReport{Failure: failure})
 			}
 			if result != nil && send(result) != nil {
 				return

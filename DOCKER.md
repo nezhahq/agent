@@ -1,10 +1,18 @@
 # Docker on Linux
 
 With a compatible Dashboard the Agent reads the local Docker socket, follows
-container events and reports compact JSON changes over the existing task stream.
+container events and sends negotiated Protobuf reports over the existing task stream.
 It reconciles every five minutes or polls every 30 seconds during an event outage.
 An older Dashboard receives no Docker reports. Hiding the tab does not disable
 collection.
+
+Docker is enabled by default. Set `disable_docker: true` in the Agent
+configuration to stop discovery, reporting and control. To retain inventory
+only, set `disable_docker_control: true`. This also blocks reading Docker Run
+and Compose source. The default socket can appear after startup. The Agent
+retries with a delay capped at one minute without reconnecting to the Dashboard.
+An oversized inventory (over 512 containers or 4 MiB of list data) or report
+(over 512 KiB) is reported as incomplete, never as an empty server.
 
 By default the socket is /var/run/docker.sock. NDM_DOCKER_SOCKET can select an
 absolute local socket. NDM_DOCKER_PROXY takes precedence and selects a read-only
@@ -17,7 +25,7 @@ Use a trusted Agent, Docker daemon and Dashboard. Access to the raw Docker socke
 can grant host privileges. A read-only bind mount of a socket does not limit
 Docker methods. DisableCommandExecute disables Docker control, including Compose
 source reads. Only authorized administrators with a protected Agent connection
-(verified TLS or literal loopback) can request actions. YAML additionally needs
+(verified TLS or literal loopback) can request actions. Editing additionally needs
 a direct TLS or local loopback request to the Dashboard.
 
 Start, stop and restart address one Engine ID directly. Editing and deletion
@@ -26,12 +34,13 @@ Stops and restarts do not force-kill a slow process.
 Deletion requires an exited container and its name and does not remove volumes.
 Compose may recreate that container later.
 
-For standalone containers the Engine can change restart policy directly.
-Changing a published port recreates the container and discards writable-layer
-changes. Back up first. The editor selects an unambiguous existing host port on
-the default bridge, retaining grouped addresses, other bindings, explicit named
-volumes and bind mounts. Anonymous volumes, ambiguous mappings and configurations
-that cannot be replayed safely are refused.
+The standalone editor exposes the name, local image, network mode, restart
+policy, published ports, environment and short-form mounts. The JSON document
+can contain secrets and is limited to 64 KiB. Use absolute bind paths or named
+volumes. Changing only the restart policy uses the Engine update API. Other
+changes recreate the container and discard writable-layer changes. Back up
+first. The Agent refuses unsafe replays such as anonymous volumes or privileged
+containers. A replacement for a stopped container stays in the created state.
 
 ## Compose
 
@@ -49,11 +58,17 @@ no source access or application. The editor selects one local UTF-8 .yml or
 Linux openat2, trusted ownership and permissions. Links and ambiguous file
 lists are refused.
 
+The form uses the Compose project directory for relative bind paths, including
+in override files. Existing paths keep their form until edited. Use the YAML
+editor for complex fields or services the form cannot represent.
+
+The preview shows the project, service, affected names and target count.
 Confirmation rechecks revisions, atomically replaces the selected file and
 runs compose up for the chosen service without pulling, building or starting
 dependencies. A positive scale or deploy.replicas in the merged configuration
 sets the requested count. Otherwise the existing count is retained, including
-stopped replicas, which may start. Changes to other services are saved only.
+stopped replicas, which may start. Only a verified deployment reports added
+and removed names. Changes to other services are saved only.
 Do not run concurrent deployments. Keep independent backups.
 
 A reverted result means recovery was checked. If a response is missing, times

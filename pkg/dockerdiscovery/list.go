@@ -20,6 +20,7 @@ const maxBody = 4 << 20
 var errUnavailable = errors.New("container list unavailable")
 
 var ErrEngine = errors.New("engine socket unavailable")
+var ErrLimit = errors.New("container inventory limit exceeded")
 var errSocket = errors.New("collector socket unavailable")
 
 type Container struct {
@@ -100,7 +101,10 @@ func List(ctx context.Context, socket string) ([]Container, error) {
 
 func decode(body io.Reader) ([]Container, error) {
 	data, err := io.ReadAll(io.LimitReader(body, maxBody+1))
-	if err != nil || len(data) > maxBody {
+	if len(data) > maxBody {
+		return nil, ErrLimit
+	}
+	if err != nil {
 		return nil, errUnavailable
 	}
 	var rows []struct {
@@ -118,8 +122,11 @@ func decode(body io.Reader) ([]Container, error) {
 		Ports      json.RawMessage
 		HostConfig struct{ NetworkMode string }
 	}
-	if json.Unmarshal(data, &rows) != nil || rows == nil || len(rows) > 512 {
+	if json.Unmarshal(data, &rows) != nil || rows == nil {
 		return nil, errUnavailable
+	}
+	if len(rows) > 512 {
+		return nil, ErrLimit
 	}
 	containers := make([]Container, 0, len(rows))
 	ids, names := map[string]bool{}, map[string]bool{}

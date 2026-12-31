@@ -114,7 +114,7 @@ func TestComposeAdmission(t *testing.T) {
 	info.HostConfig.NetworkMode = "host"
 	info.HostConfig.Binds = []string{"/app:/data"}
 	info.Config.Labels = labels
-	rows := []map[string]any{{"Id": id, "Labels": labels}}
+	rows := []map[string]any{{"Id": id, "Names": []string{"/demo-db-1"}, "Labels": labels}}
 	e := engine{&http.Client{Transport: scriptedEngine(func(r *http.Request) (int, any) {
 		if r.Method == "GET" {
 			switch r.URL.Path {
@@ -130,7 +130,7 @@ func TestComposeAdmission(t *testing.T) {
 	op := DockerOperation{ID: id, Name: "demo-db-1", Action: "compose", YAML: "test"}
 	original := change{DockerOperation: op}
 	original.paths, original.dir = f.path, filepath.Dir(f.path)
-	original.originalReplicas = replicas{id: ""}
+	original.originalReplicas = replicas{id: {name: "demo-db-1"}}
 	if !original.sources() {
 		t.Fatal("missing original revision")
 	}
@@ -157,9 +157,9 @@ func TestComposeAdmission(t *testing.T) {
 	rows = rows[:1]
 	sibling := maps.Clone(labels)
 	sibling[compose+"container-number"] = "2"
-	rows = append(rows, map[string]any{"Id": strings.Repeat("b", 64), "Labels": sibling, "State": "exited"})
+	rows = append(rows, map[string]any{"Id": strings.Repeat("b", 64), "Names": []string{"/demo-db-2"}, "Labels": sibling, "State": "exited"})
 	p := projectOperation{name: "demo", service: "db", dir: filepath.Dir(f.path), paths: f.path}
-	if list := p.members(e, labels[compose+"config-hash"]); len(list) != 2 || list[strings.Repeat("b", 64)] != "exited" {
+	if list := p.members(e, labels[compose+"config-hash"]); len(list) != 2 || list[strings.Repeat("b", 64)].state != "exited" {
 		t.Fatal("stopped replica missing")
 	}
 	rows = rows[:1]
@@ -180,6 +180,23 @@ func TestComposeAdmission(t *testing.T) {
 	x = change{DockerOperation: op}
 	if !x.prepare(e) || !x.compose || x.file != nil {
 		t.Fatal("lifecycle must only require Engine")
+	}
+}
+
+func TestComposeVerifiedMembers(t *testing.T) {
+	p := projectOperation{name: "shop", service: "web", replicas: 2, originalReplicas: replicas{
+		"old-id": {"web-1", "running"}, "b": {"web-2", "running"}, "c": {"web-3", "exited"},
+	}}
+	var preview, done DockerReply
+	p.summary(&preview)
+	if preview.Project != "shop" || preview.Service != "web" || preview.Replicas != 2 ||
+		!reflect.DeepEqual(preview.Affected, []string{"web-1", "web-2", "web-3"}) || len(preview.Removed)+len(preview.Added) != 0 {
+		t.Fatal(preview)
+	}
+	p.verifiedReplicas = replicas{"new-id": {"web-1", "running"}, "d": {"web-4", "running"}}
+	p.summary(&done)
+	if !reflect.DeepEqual(done.Affected, preview.Affected) || !reflect.DeepEqual(done.Removed, []string{"web-2", "web-3"}) || !reflect.DeepEqual(done.Added, []string{"web-4"}) {
+		t.Fatal(done)
 	}
 }
 

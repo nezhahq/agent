@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"encoding/json"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -10,8 +9,17 @@ import (
 
 	"github.com/nezhahq/agent/pkg/dockerdiscovery"
 	pb "github.com/nezhahq/agent/proto"
+	"google.golang.org/protobuf/proto"
 )
 
+func reportFrame(t *testing.T, r *pb.TaskResult) *pb.DockerReport {
+	t.Helper()
+	v := new(pb.DockerReport)
+	if r == nil || !r.Successful || r.Data != "" || proto.Unmarshal(r.Payload, v) != nil || v.Sampled == 0 {
+		t.Fatal("invalid report")
+	}
+	return v
+}
 func TestDockerTimers(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
@@ -41,11 +49,12 @@ func TestDockerTimers(t *testing.T) {
 			}
 		}
 		step(0)
-		if reads != 1 || len(sent) != 1 || sent[0].Data != `{"e":1,"f":[]}` {
+		if reads != 1 || len(sent) != 1 || !reportFrame(t, sent[0]).Full || reportFrame(t, sent[0]).Epoch != 1 {
 			t.Fatal("first sample")
 		}
 		step(5*time.Minute - time.Second)
-		if reads != 1 || d.heartbeat(time.Now()) != "1:299:e" {
+		var beat pb.DockerHeartbeat
+		if reads != 1 || proto.Unmarshal(d.heartbeat(time.Now()), &beat) != nil || beat.Sequence != 1 || beat.Age != 299 || beat.Polling {
 			t.Fatal("idle")
 		}
 		step(time.Second)
@@ -56,8 +65,7 @@ func TestDockerTimers(t *testing.T) {
 		if reads != 13 || len(sent) != 3 || sent[2].Id != 3 {
 			t.Fatalf("hourly calibration: %d %d", reads, len(sent))
 		}
-		var frame dockerFrame
-		if json.Unmarshal([]byte(sent[2].Data), &frame) != nil || frame.Full == nil {
+		if !reportFrame(t, sent[2]).Full {
 			t.Fatal("expected full")
 		}
 		for range 100 {
@@ -75,7 +83,7 @@ func TestDockerTimers(t *testing.T) {
 		}
 		mode <- false
 		step(time.Second * 2)
-		if d.heartbeat(time.Now()) != "4:2:p" {
+		if proto.Unmarshal(d.heartbeat(time.Now()), &beat) != nil || beat.Sequence != 4 || beat.Age != 2 || !beat.Polling {
 			t.Fatal(d.heartbeat(time.Now()))
 		}
 		mode <- true
@@ -99,12 +107,12 @@ func TestDockerDeltas(t *testing.T) {
 	if sample().Successful || sample() != nil {
 		t.Fatal("error transition")
 	}
-	if sample(a, b).Data != "{}" {
+	if !reportFrame(t, sample(a, b)).Full {
 		t.Fatal("unchanged recovery")
 	}
 	a.ID = "c"
-	var f dockerFrame
-	if json.Unmarshal([]byte(sample(a, b).Data), &f) != nil || len(f.Upsert) != 1 || f.Upsert[0] != a || len(f.Remove) != 1 || f.Remove[0] != "a" {
+	f := reportFrame(t, sample(a, b))
+	if len(f.Rows) != 1 || f.Rows[0].Id != a.ID || len(f.Removed) != 1 || f.Removed[0] != "a" {
 		t.Fatal("rebuild")
 	}
 }

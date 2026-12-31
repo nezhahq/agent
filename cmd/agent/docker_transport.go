@@ -10,6 +10,7 @@ import (
 	pb "github.com/nezhahq/agent/proto"
 	"google.golang.org/grpc"
 	"google.golang.org/grpc/metadata"
+	"google.golang.org/protobuf/proto"
 )
 
 // The handshake belongs to this connection only. Never wrap a disabled stream.
@@ -34,10 +35,10 @@ func (o dockerOffer) context(ctx context.Context) context.Context {
 	}
 	ctx = discoveryOffer(ctx, o.socket)
 
-	if controlEnabled(o) {
-		ctx = metadata.AppendToOutgoingContext(ctx, "nezha-docker-control", "1")
+	if reason := controlReason(o); reason != "" {
+		return metadata.AppendToOutgoingContext(ctx, "nezha-docker-reason", reason)
 	}
-	return ctx
+	return metadata.AppendToOutgoingContext(ctx, "nezha-docker-control", "1")
 }
 
 // Bind before starting either daemon. All results still pass through the
@@ -48,7 +49,7 @@ func (o dockerOffer) bind(s *connectionSession, stream pb.NezhaService_RequestTa
 	}
 	d := &dockerSession{resync: make(chan struct{}, 1)}
 	if controlEnabled(o) {
-		d.ops = make(chan string, 1)
+		d.ops = make(chan *pb.DockerCommand, 1)
 	}
 	tasks := s.bindRequestTask(&dockerStream{stream, d})
 
@@ -78,9 +79,10 @@ func (s *dockerStream) Recv() (*pb.Task, error) {
 	for {
 		task, err := s.NezhaService_RequestTaskClient.Recv()
 		if err == nil && task.GetType() == controlType && task.GetId() == 0 {
-			if len(task.GetData()) <= dockerdiscovery.MaxControl {
+			var cmd pb.DockerCommand
+			if task.Data == "" && len(task.Payload) > 0 && len(task.Payload) <= dockerdiscovery.MaxControl && proto.Unmarshal(task.Payload, &cmd) == nil {
 				select {
-				case s.state.ops <- task.GetData():
+				case s.state.ops <- &cmd:
 				default:
 				}
 			}
@@ -97,8 +99,8 @@ func (s *dockerStream) Recv() (*pb.Task, error) {
 }
 
 func (s *dockerStream) Send(r *pb.TaskResult) error {
-	if r.GetType() == model.TaskTypeKeepalive && r.GetData() == "" {
-		r.Data = s.state.heartbeat(time.Now())
+	if r.GetType() == model.TaskTypeKeepalive && r.GetData() == "" && len(r.Payload) == 0 {
+		r.Payload = s.state.heartbeat(time.Now())
 	}
 	return s.NezhaService_RequestTaskClient.Send(r)
 }

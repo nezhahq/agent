@@ -5,6 +5,8 @@ import (
 	"net/netip"
 	"slices"
 	"strings"
+
+	pb "github.com/nezhahq/agent/proto"
 )
 
 // Keep the normalized vector comparable for change detection. Empty (no
@@ -73,4 +75,24 @@ func mode(s string) string {
 		return ""
 	}
 	return s
+}
+
+// Only changed rows need to expand the comparable port representation.
+func ReportRows(rows []Container) []*pb.DockerRow {
+	out := make([]*pb.DockerRow, 0, len(rows))
+	for _, r := range rows {
+		v := &pb.DockerRow{Id: r.ID, Name: r.Name, Image: r.Image, State: r.State, Health: r.Health, Started: r.Started, Created: r.Created, NetworkMode: r.Mode, Compose: r.Compose, Crash: r.Crash, Restarts: r.Restarts}
+		if r.Ports != "" {
+			b := &pb.DockerBindings{Limited: r.Ports == `"limit"`}
+			var ports []port
+			if !b.Limited && json.Unmarshal([]byte(r.Ports), &ports) == nil {
+				for _, p := range ports {
+					b.Ports = append(b.Ports, &pb.DockerPort{Ip: p.IP, PublicPort: uint32(p.PublicPort), PrivatePort: uint32(p.PrivatePort), Type: p.Type})
+				}
+			}
+			v.Bindings = b
+		}
+		out = append(out, v)
+	}
+	return out
 }

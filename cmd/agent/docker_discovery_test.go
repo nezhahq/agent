@@ -14,7 +14,7 @@ func TestDockerNegotiation(t *testing.T) {
 		enabled         bool
 	}{
 		{"", "1", false}, {"tcp://example:2375", "1", false}, {"relative", "1", false},
-		{socket, "", false}, {socket, "2", false}, {socket, "1", true},
+		{socket, "", false}, {socket, "1", false}, {socket, "2", true},
 	} {
 		if discoveryAccepted(metadata.Pairs(dockerCapability, tc.version), tc.socket) != tc.enabled {
 			t.Fatalf("unexpected decision %+v", tc)
