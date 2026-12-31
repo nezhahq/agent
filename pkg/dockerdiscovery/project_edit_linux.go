@@ -1,0 +1,312 @@
+package dockerdiscovery
+
+import (
+	"bytes"
+	"cmp"
+	"context"
+	"crypto/sha256"
+	"encoding/json"
+	"fmt"
+	"io"
+	"maps"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+	"unicode/utf8"
+)
+
+const compose = "com.docker.compose."
+
+type projectOperation struct {
+	socket, revision, resolved        string
+	beforeYAML                        []byte
+	conflict                          bool
+	file                              *projectFile
+	files                             []*projectFile
+	names                             []string
+	originalReplicas                  replicas
+	overrideScale                     int
+	replicas                          int
+	docker, dir, name, service, paths string
+}
+
+// Keep the original project directory and file precedence. Only the selected
+// source comes from stdin during validation; deployment always uses disk.
+func (p *projectOperation) arguments(input []byte) []string {
+	args := []string{"--host", "unix://" + p.socket, "compose", "--project-directory", p.dir, "-p", p.name}
+	for _, f := range p.files {
+		path := f.path
+		if input != nil && f == p.file {
+			path = "-"
+		}
+		args = append(args, "-f", path)
+	}
+	return args
+}
+
+func (p *projectOperation) run(ctx context.Context, input []byte, args ...string) ([]byte, bool) {
+	fixed := p.arguments(input)
+	cmd := exec.CommandContext(ctx, p.docker, append(fixed, args...)...)
+	cmd.Env = []string{"PATH=/usr/local/bin:/usr/bin:/bin", "HOME=/nonexistent", "DOCKER_CONFIG=/nonexistent", "COMPOSE_REMOVE_ORPHANS=0", "COMPOSE_MENU=0", "COMPOSE_PROFILES=", "COMPOSE_BAKE=false", "COMPOSE_EXPERIMENTAL_GIT_REMOTE=false", "COMPOSE_EXPERIMENTAL_OCI_REMOTE=false"}
+	cmd.Dir = p.dir
+	cmd.Stdin = bytes.NewReader(input)
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.Cancel = func() error { return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL) }
+	cmd.WaitDelay = time.Second
+	if input == nil {
+		return nil, cmd.Run() == nil
+	}
+	out, err := cmd.StdoutPipe()
+	if err != nil || cmd.Start() != nil {
+		return nil, false
+	}
+	data, err := io.ReadAll(io.LimitReader(out, maxBody+1))
+	out.Close()
+	return data, cmd.Wait() == nil && err == nil && len(data) <= maxBody
+}
+
+func (p *projectOperation) hash(ctx context.Context, data []byte) string {
+	if p.docker == "" {
+		return ""
+	}
+	out, ok := p.run(ctx, data, "config", "--hash", p.service)
+	service, hash, _ := strings.Cut(strings.TrimSpace(string(out)), " ")
+	if !ok || service != p.service || !validID(hash) {
+		return ""
+	}
+	return hash
+}
+
+// Let Compose resolve overrides, interpolation and deployment replicas.
+// Preserve a CLI-only scale when the merged project specifies no count.
+func (p *projectOperation) targetCount(ctx context.Context) int {
+	out, ok := p.run(ctx, p.file.after, "config", "--format", "json", "--", p.service)
+	var project struct {
+		Services map[string]struct {
+			Scale  *int
+			Deploy struct{ Replicas *int }
+		}
+	}
+	if !ok || json.Unmarshal(out, &project) != nil {
+		return 0
+	}
+	service, ok := project.Services[p.service]
+	if !ok {
+		return 0
+	}
+	if count := cmp.Or(service.Scale, service.Deploy.Replicas); count != nil {
+		return *count
+	}
+	p.overrideScale = len(p.originalReplicas)
+	return p.overrideScale
+}
+
+type replicas map[string]string // Engine ID to state, including stopped replicas.
+
+// Use the real service members, including stopped replicas. Exclude one-offs.
+// Ambiguous projects or duplicate replica numbers may indicate an in-flight
+// replacement. Do not edit while the service membership is changing.
+func (p *projectOperation) members(e engine, hash string) replicas {
+	var rows []struct {
+		ID, State string
+		Labels    map[string]string
+	}
+	if !e.call("GET", "/containers/json?all=1", nil, &rows) {
+		return nil
+	}
+	seen := map[string]bool{}
+	ids := replicas{}
+	for _, r := range rows {
+		l := r.Labels
+		if l[compose+"project"] != p.name || strings.EqualFold(l[compose+"oneoff"], "true") {
+			continue
+		}
+		if l[compose+"project.config_files"] != p.paths || l[compose+"project.working_dir"] != p.dir {
+			return nil
+		}
+		if l[compose+"service"] != p.service {
+			continue
+		}
+		n := l[compose+"container-number"]
+		number, err := strconv.Atoi(n)
+		_, duplicate := ids[r.ID]
+		if err != nil || number < 1 || seen[n] || duplicate || !validID(r.ID) || l[compose+"config-hash"] != hash {
+			return nil
+		}
+		seen[n] = true
+		ids[r.ID] = r.State
+	}
+	return ids
+}
+
+// Revision binds the selector, the whole ordered input set, and all replicas.
+// The dashboard can only send an index, never a path or command.
+func (x *change) sources() bool {
+	paths := strings.SplitN(x.paths, ",", 65)
+	if x.File < 0 || x.File >= len(paths) || len(paths) > 64 || !filepath.IsAbs(x.dir) || filepath.Clean(x.dir) != x.dir {
+		return false
+	}
+	if x.dir != filepath.Dir(paths[0]) {
+		dir := projectDir(x.dir, true)
+		if dir == nil {
+			return false
+		}
+		dir.Close()
+	}
+	h := sha256.New()
+	fmt.Fprint(h, x.File, x.dir, x.originalReplicas)
+	for i, path := range paths {
+		if slices.Contains(paths[:i], path) {
+			return false
+		}
+		f := openProject(path, i != x.File || x.YAML == "")
+		if f == nil || !utf8.Valid(f.before) {
+			return false
+		}
+		if i == x.File {
+			x.file = f
+		}
+		x.files = append(x.files, f)
+		x.names = append(x.names, filepath.Base(path))
+		io.WriteString(h, f.revision())
+	}
+	x.revision = fmt.Sprintf("%x", h.Sum(nil))
+	return true
+}
+
+func (p *projectOperation) intact(applied bool) bool {
+	for _, f := range p.files {
+		data := f.before
+		if f == p.file && applied {
+			data = f.after
+		}
+		if !f.matches(data) {
+			return false
+		}
+	}
+	return true
+}
+
+func (x *change) project(e engine) bool {
+	l := x.info.Config.Labels
+	x.name, x.service = l[compose+"project"], l[compose+"service"]
+	x.paths, x.dir = l[compose+"project.config_files"], l[compose+"project.working_dir"]
+	old := l[compose+"config-hash"]
+	x.reason = "compose_labels"
+	if !projectName.MatchString(x.name) || !namePattern.MatchString(x.service) || !strings.EqualFold(l[compose+"oneoff"], "false") || !validID(old) || x.paths == "" || x.dir == "" {
+		return false
+	}
+	x.reason = "compose_mismatch"
+	x.originalReplicas = x.members(e, old)
+	x.replicas = len(x.originalReplicas)
+	if _, member := x.originalReplicas[x.ID]; !member || !e.allowed() {
+		return false
+	}
+	x.reason = "compose_path"
+	if !x.sources() {
+		return false
+	}
+	if x.Revision != "" && x.revision != x.Revision {
+		x.conflict = true
+		return false
+	}
+	for _, bin := range []string{"/usr/bin/docker", "/usr/local/bin/docker"} {
+		if _, err := exec.LookPath(bin); err == nil {
+			x.docker = bin
+			break
+		}
+	}
+	x.beforeYAML = x.file.before
+	x.reason = "compose_cli"
+	hash := x.hash(e.ctx, x.beforeYAML)
+	if hash == "" {
+		return false
+	}
+	x.reason = "compose_mismatch"
+	if hash != old {
+		return false
+	}
+	if x.YAML == "" {
+		return x.intact(false)
+	}
+	x.reason = "compose_yaml"
+	x.file.after = []byte(x.YAML)
+	if bytes.Equal(x.beforeYAML, x.file.after) {
+		return false
+	}
+	x.replicas = x.targetCount(e.ctx)
+	if x.replicas < 1 {
+		return false
+	}
+	x.resolved = x.hash(e.ctx, x.file.after)
+	x.after = "running"
+	return x.resolved != "" && x.intact(false)
+}
+
+func (p *projectOperation) up(e engine, count int) bool {
+	if !e.allowed() {
+		return false
+	}
+	args := []string{"up", "-d", "--no-deps", "--no-build", "--pull", "never", "--wait"}
+	if count > 0 {
+		args = append(args, "--scale", p.service+"="+strconv.Itoa(count))
+	}
+	_, ok := p.run(e.ctx, nil, append(args, "--", p.service)...)
+	// A service without a healthcheck may exit just after Compose returns.
+	if ok {
+		select {
+		case <-time.After(250 * time.Millisecond):
+		case <-e.ctx.Done():
+			return false
+		}
+	}
+	return ok
+}
+
+func (rows replicas) running(count int) bool {
+	for _, state := range rows {
+		if state != "running" {
+			return false
+		}
+	}
+	return len(rows) == count
+}
+
+func (x *change) deploy(e, recovery engine) string {
+	p := &x.projectOperation
+	old := x.info.Config.Labels[compose+"config-hash"]
+	defer p.file.release()
+	if !maps.Equal(p.originalReplicas, p.members(e, old)) || !e.allowed() || !p.intact(false) || !p.file.swap(false) {
+		return "conflict"
+	}
+	if !p.intact(true) {
+		return "uncertain"
+	}
+	ok := p.up(e, p.overrideScale)
+	rows := p.members(e, p.resolved)
+	if e.ctx.Err() != nil || !p.intact(true) {
+		return "uncertain"
+	}
+	if ok && rows.running(p.replicas) {
+		return "done"
+	}
+
+	// Never reapply on an ambiguous engine result or a partially replaced
+	// service. If no instance changed, only restore the selected file.
+	unchanged := maps.Equal(p.originalReplicas, p.members(recovery, old))
+	if (!unchanged && len(rows) != p.replicas) || !recovery.allowed() || !p.file.swap(true) || !p.intact(false) {
+		return "uncertain"
+	}
+	if unchanged {
+		return "reverted"
+	}
+	count := len(p.originalReplicas)
+	if p.originalReplicas.running(count) && p.up(recovery, count) && p.members(recovery, old).running(count) && p.intact(false) {
+		return "reverted"
+	}
+	return "uncertain"
+}
