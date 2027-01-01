@@ -51,11 +51,11 @@ func (d *dockerSession) manage(tasks *requestTaskSession, o dockerOffer, dirty c
 			in := dockerdiscovery.DockerRequest{
 				Request: cmd.Request, Expires: cmd.Expires,
 				DockerOperation: dockerdiscovery.DockerOperation{
-					Action: cmd.Action, ID: cmd.Id, Name: cmd.Name, Value: cmd.Value, Old: int(cmd.Old),
+					Action: cmd.Action, ID: cmd.Id, Name: cmd.Name,
 					File: int(cmd.File), YAML: cmd.Yaml, Revision: cmd.Revision, Token: cmd.Token, Confirm: cmd.Confirm,
 				},
 			}
-			reply := controller.Handle(ctx, o.socket, in, func() bool { return controlEnabled(o) })
+			reply := controller.Handle(ctx, o.socket, in, func() bool { return cmd.Value == "" && cmd.Old == 0 && controlEnabled(o) })
 			payload, err := proto.Marshal(&pb.DockerResponse{
 				Request: reply.Request, Code: reply.Code, Token: reply.Token, Before: reply.Before, After: reply.After, Reason: reply.Reason,
 				Compose: reply.Compose, WorkDir: reply.WorkDir, Service: reply.Service, Files: reply.Files, Replicas: int32(reply.Replicas),

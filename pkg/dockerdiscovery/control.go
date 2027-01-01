@@ -13,7 +13,6 @@ import (
 	"net/url"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -30,8 +29,6 @@ type DockerOperation struct {
 	ID       string `json:"id"`
 	Name     string `json:"name"`
 	Action   string `json:"action"`
-	Value    string `json:"value,omitempty"`
-	Old      int    `json:"old,omitempty"`
 	Token    string `json:"token,omitempty"`
 	Confirm  string `json:"confirm,omitempty"`
 }
@@ -122,8 +119,7 @@ type change struct {
 	compose       bool
 	reason        string
 	projectOperation
-	pins map[string][]binding
-	run  *runSpec
+	run *runSpec
 }
 
 type engine struct {
@@ -190,12 +186,12 @@ func (c *Controller) Handle(ctx context.Context, socket string, in DockerRequest
 	c.plan = nil
 	token := in.Token
 	direct := in.Action == "start" || in.Action == "stop" || in.Action == "restart"
-	if direct && (token != "" || in.Confirm != "" || in.Old != 0 || in.Value != "") {
+	if direct && (token != "" || in.Confirm != "") {
 		return reply
 	}
 	edit := in.Action == "compose" || in.Action == "run"
 	if edit {
-		if in.Action == "run" && in.File != 0 || in.File < 0 || in.File >= 64 || in.Value != "" || in.Old != 0 || len(in.YAML) > maxEditBytes ||
+		if in.Action == "run" && in.File != 0 || in.File < 0 || in.File >= 64 || len(in.YAML) > maxEditBytes ||
 			(in.YAML != "" || in.Revision != "" || token != "") && (!validID(in.Revision) || in.YAML == "") {
 			return reply
 		}
@@ -322,43 +318,10 @@ func (x *change) prepare(e engine) bool {
 		x.after = "removed"
 		return !running
 	}
-	if x.compose || running && r.State.Health != nil && r.State.Health.Status != "healthy" {
+	if x.Action != "run" || x.compose || running && r.State.Health != nil && r.State.Health.Status != "healthy" {
 		return false
 	}
-	switch x.Action {
-	case "run":
-		return x.prepareRun(e)
-	case "policy":
-		x.before = h.RestartPolicy.Name
-		if h.RestartPolicy.MaximumRetryCount != 0 || !slices.Contains([]string{"no", "always", "unless-stopped", "on-failure"}, x.Value) {
-			return false
-		}
-	case "port":
-		n, err := strconv.ParseInt(x.Value, 10, 64)
-		if err != nil || strconv.FormatInt(n, 10) != x.Value || n < 1024 || n > 65535 || x.Old < 1 || x.Old > 65535 || !running {
-			return false
-		}
-		x.before = strconv.Itoa(x.Old)
-		x.pins = r.remap(x.before, x.Value)
-		if x.pins == nil {
-			return false
-		}
-		var rows []struct{ Ports []struct{ PublicPort int64 } }
-		if !e.call("GET", "/containers/json?all=1", nil, &rows) || rows == nil {
-			return false
-		}
-		for _, row := range rows {
-			for _, b := range row.Ports {
-				if b.PublicPort == n {
-					return false
-				}
-			}
-		}
-	default:
-		return false
-	}
-	x.after = x.Value
-	return x.before != x.after
+	return x.prepareRun(e)
 }
 
 // Recreating a standalone container needs more information than lifecycle
@@ -395,36 +358,6 @@ func (r inspection) replayable() bool {
 	}
 	return true
 }
-func (r inspection) remap(old, next string) map[string][]binding {
-	if !r.replayable() || (r.HostConfig.NetworkMode != "bridge" && r.HostConfig.NetworkMode != "default") {
-		return nil
-	}
-	h := r.HostConfig
-	// One host port can represent both IPv4 and IPv6 on the same target.
-	// The wire selector cannot distinguish different targets with that number.
-	pins := make(map[string][]binding, len(h.PortBindings))
-	target := ""
-	for key, values := range h.PortBindings {
-		pins[key] = slices.Clone(values)
-		for i, b := range values {
-			if b.HostPort == "" || b.HostPort == "0" || b.HostPort == next {
-				return nil
-			}
-			if b.HostPort == old {
-				if target != "" && target != key || !strings.HasSuffix(key, "/tcp") && !strings.HasSuffix(key, "/udp") {
-					return nil
-				}
-				target = key
-				pins[key][i].HostPort = next
-			}
-		}
-	}
-	if target == "" {
-		return nil
-	}
-	return pins
-}
-
 func (e engine) action(id, action string) bool {
 	return validID(id) && e.call("POST", "/containers/"+id+"/"+action, nil, nil)
 }
@@ -531,11 +464,7 @@ func (x *change) apply(e engine) string {
 		if x.run == nil {
 			return x.update(e, recovery, running)
 		}
-		fallthrough
-	case "port":
 		return x.replace(e, recovery)
-	case "policy":
-		return x.update(e, recovery, running)
 	case "delete":
 		if e.remove(id, x.Name) {
 			return "done"
@@ -568,7 +497,7 @@ func (x *change) apply(e engine) string {
 }
 
 func (x *change) update(e, recovery engine, running bool) string {
-	original, updated := x.info.HostConfig.RestartPolicy, policy{Name: x.Value}
+	original, updated := x.info.HostConfig.RestartPolicy, policy{Name: x.after}
 	// A matching inspect does not identify the writer. Never undo someone
 	// else's update after a rejection or a lost acknowledgement.
 	status := e.update(x.ID, updated)
@@ -607,28 +536,9 @@ func (x *change) replace(e, recovery engine) string {
 	if json.Unmarshal(x.raw["Config"], &config) != nil || json.Unmarshal(x.raw["HostConfig"], &host) != nil || config == nil || host == nil {
 		return "refused"
 	}
-	pins := x.pins
-	host["PortBindings"], _ = json.Marshal(pins)
-	newName := x.Name
-	if x.run != nil {
-		newName = x.run.Name
-		x.run.configure(config, host)
-	} else {
-		config["Image"], _ = json.Marshal(x.info.Image)
-	}
+	newName := x.run.Name
+	x.run.configure(config, host)
 	config["HostConfig"], _ = json.Marshal(host)
-	matches := func(r inspection, name string, want map[string][]binding) bool {
-		return r.Name == "/"+name && r.Image == x.info.Image && maps.EqualFunc(r.HostConfig.PortBindings, want, slices.Equal[[]binding]) &&
-			sameEnv(r.Config.Env, x.info.Config.Env) &&
-			r.HostConfig.ReadonlyRootfs == x.info.HostConfig.ReadonlyRootfs && r.HostConfig.NetworkMode == x.info.HostConfig.NetworkMode &&
-			len(r.Mounts) == len(x.info.Mounts) && !slices.ContainsFunc(x.info.Mounts, func(m mount) bool { return !slices.Contains(r.Mounts, m) })
-	}
-	matchesNext := func(r inspection) bool {
-		if x.run == nil {
-			return matches(r, newName, pins)
-		}
-		return x.run.matches(r)
-	}
 	running := x.info.State.Status == "running"
 	if running && !e.stop(x.ID, x.Name) {
 		return "uncertain"
@@ -647,21 +557,19 @@ func (x *change) replace(e, recovery engine) string {
 			if !validID(next.ID) || next.ID == x.ID {
 				return "uncertain"
 			}
-			if x.run != nil {
-				created, ok := e.inspect(next.ID)
-				if !ok || created.Name != "/"+newName || created.State.Status != "created" {
+			created, ok := e.inspect(next.ID)
+			if !ok || created.Name != "/"+newName || created.State.Status != "created" {
+				return "uncertain"
+			}
+			if !x.run.matches(created) {
+				if !recovery.remove(next.ID, newName) {
 					return "uncertain"
 				}
-				if !matchesNext(created) {
-					if !recovery.remove(next.ID, newName) {
-						return "uncertain"
-					}
-					return x.restore(recovery, backup, running, matches)
-				}
+				return x.restore(recovery, backup, running)
 			}
 			if !running && len(next.Warnings) == 0 {
 				r, ok := e.inspect(next.ID)
-				if ok && r.State.Status == "created" && matchesNext(r) && e.remove(x.ID, backup) {
+				if ok && r.State.Status == "created" && x.run.matches(r) && e.remove(x.ID, backup) {
 					return "done"
 				}
 				return "uncertain"
@@ -679,7 +587,7 @@ func (x *change) replace(e, recovery engine) string {
 				case verified:
 					verifiedNext := func(client engine) bool {
 						r, ok := client.inspect(next.ID)
-						return ok && healthy(r) && matchesNext(r)
+						return ok && healthy(r) && x.run.matches(r)
 					}
 					if verifiedNext(e) && e.remove(x.ID, backup) && verifiedNext(recovery) {
 						return "done"
@@ -688,7 +596,7 @@ func (x *change) replace(e, recovery engine) string {
 				}
 			}
 			r, ok := recovery.inspect(next.ID)
-			if !ok || !matchesNext(r) {
+			if !ok || !x.run.matches(r) {
 				return "uncertain"
 			}
 			if r.State.Status == "running" && !recovery.stop(next.ID, newName) || !recovery.remove(next.ID, newName) {
@@ -696,18 +604,24 @@ func (x *change) replace(e, recovery engine) string {
 			}
 		}
 	}
-	return x.restore(recovery, backup, running, matches)
+	return x.restore(recovery, backup, running)
 }
-func (x *change) restore(recovery engine, backup string, running bool, matches func(inspection, string, map[string][]binding) bool) string {
+func (x *change) restore(recovery engine, backup string, running bool) string {
+	matches := func(r inspection, name string) bool {
+		return r.Name == "/"+name && r.Image == x.info.Image && maps.EqualFunc(r.HostConfig.PortBindings, x.info.HostConfig.PortBindings, slices.Equal[[]binding]) &&
+			sameEnv(r.Config.Env, x.info.Config.Env) &&
+			r.HostConfig.ReadonlyRootfs == x.info.HostConfig.ReadonlyRootfs && r.HostConfig.NetworkMode == x.info.HostConfig.NetworkMode &&
+			len(r.Mounts) == len(x.info.Mounts) && !slices.ContainsFunc(x.info.Mounts, func(m mount) bool { return !slices.Contains(r.Mounts, m) })
+	}
 	r, ok := recovery.inspect(x.ID)
 	if !ok || r.State.Status != "exited" {
 		return "uncertain"
 	}
-	if matches(r, backup, x.info.HostConfig.PortBindings) {
+	if matches(r, backup) {
 		if !recovery.action(x.ID, "rename?name="+url.QueryEscape(x.Name)) {
 			return "uncertain"
 		}
-	} else if !matches(r, x.Name, x.info.HostConfig.PortBindings) {
+	} else if !matches(r, x.Name) {
 		return "uncertain"
 	}
 	if !running {
@@ -715,7 +629,7 @@ func (x *change) restore(recovery engine, backup string, running bool, matches f
 	}
 	if recovery.action(x.ID, "start") && recovery.verify(x.ID, x.Name, true, nil) == verified {
 		r, ok = recovery.inspect(x.ID)
-		if ok && healthy(r) && matches(r, x.Name, x.info.HostConfig.PortBindings) {
+		if ok && healthy(r) && matches(r, x.Name) {
 			return "reverted"
 		}
 	}

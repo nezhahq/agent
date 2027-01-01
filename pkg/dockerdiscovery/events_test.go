@@ -9,18 +9,16 @@ func TestDockerEventFilter(t *testing.T) {
 		`{"Type":"container","Action":"exec_start: ignored"}`:    false,
 		`{"Type":"image","Action":"create"}`:                     false,
 	} {
-		if got, err := relevant([]byte(raw)); err != nil || got != want {
+		if got, err := parseEvent([]byte(raw), &signalEvent{}); err != nil || got != want {
 			t.Fatal(raw)
 		}
 	}
-	if _, err := relevant([]byte("not json")); err == nil {
-		t.Fatal("invalid hint")
-	}
 	for _, bad := range []string{
+		"not json",
 		`{"Type":"container","Action":"start","timeNano":"bad"}`,
 		`{"Type":"container","Action":"die","Actor":{"Attributes":{"exitCode":{}}}}`,
 	} {
-		if _, err := relevant([]byte(bad)); err == nil {
+		if _, err := parseEvent([]byte(bad), &signalEvent{}); err == nil {
 			t.Fatal("must end untrusted stream")
 		}
 	}

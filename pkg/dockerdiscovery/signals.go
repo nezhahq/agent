@@ -1,7 +1,6 @@
 package dockerdiscovery
 
 import (
-	"encoding/json"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,22 +35,6 @@ type Signals struct {
 	parked     func()
 	starts     map[string]*startEntry
 	blocked    time.Time
-}
-
-func (s *Signals) observe(line []byte) {
-	s.observeAt(line, time.Now())
-}
-
-func (s *Signals) observeAt(line []byte, now time.Time) {
-	var e signalEvent
-	if err := json.Unmarshal(line, &e); err != nil {
-		s.Invalidate()
-		return
-	}
-	if e.Type != "container" {
-		return
-	}
-	s.record(e, now)
 }
 
 func (s *Signals) record(e signalEvent, now time.Time) {

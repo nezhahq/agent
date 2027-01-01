@@ -11,12 +11,6 @@ import (
 	"time"
 )
 
-// Only a hint. Never trust event attributes as container metadata.
-func relevant(line []byte) (bool, error) {
-	var hint signalEvent
-	return parseEvent(line, &hint)
-}
-
 // Reject a partial lifecycle record before announcing a dirty list. An
 // uninterrupted subscription is the basis for reusing verified start times.
 func parseEvent(line []byte, hint *signalEvent) (bool, error) {

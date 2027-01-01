@@ -30,7 +30,7 @@ func TestRunProjection(t *testing.T) {
 	b, _ := json.Marshal(spec)
 	x.YAML = string(b)
 	x.Revision = x.revision
-	if !x.prepareRun(engine{}) || x.run != nil || x.Value != "always" {
+	if !x.prepareRun(engine{}) || x.run != nil || x.after != "always" {
 		t.Fatal("expected in-place update")
 	}
 	x.YAML = `{"restart":"always"}`

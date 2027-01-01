@@ -238,7 +238,7 @@ func TestParkedEvents(t *testing.T) {
 	if !s.Park(func() { stopped = true }) || s.byID != nil {
 		t.Fatal("alert leak")
 	}
-	s.observe([]byte(`{"Type":"container","Action":"start","Actor":{"ID":"` + id + `"}}`))
+	s.observeAt([]byte(`{"Type":"container","Action":"start","Actor":{"ID":"`+id+`"}}`), time.Now())
 	if !s.Resume() || len(s.starts) != 0 || stopped {
 		t.Fatal("offline restart")
 	}

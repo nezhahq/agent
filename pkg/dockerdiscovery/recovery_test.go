@@ -89,7 +89,7 @@ func TestControlLostUpdateDoesNotClobber(t *testing.T) {
 		observed, want string
 	}{{0, "no", "uncertain"}, {0, "on-failure", "uncertain"}, {0, "always", "uncertain"}, {409, "always", "conflict"}} {
 		id := strings.Repeat("a", 64)
-		x := change{DockerOperation: DockerOperation{Action: "policy", Value: "always", Name: "web", ID: id}}
+		x := change{DockerOperation: DockerOperation{Action: "run", Name: "web", ID: id}, after: "always"}
 		x.info.HostConfig.RestartPolicy.Name = "no"
 		x.info.State.Status = "exited"
 		calls := 0

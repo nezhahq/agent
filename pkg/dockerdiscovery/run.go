@@ -79,7 +79,7 @@ func (x *change) prepareRun(e engine) bool {
 	}
 	// Docker and the editor can encode an empty list as either null or [].
 	if next.Name == before.Name && next.Image == before.Image && next.matchesOptions(r) {
-		x.Value, x.before, x.after = next.Restart, before.Restart, next.Restart
+		x.before, x.after = before.Restart, next.Restart
 		return !h.AutoRemove && next.Restart != before.Restart
 	}
 	if !r.replayable() || !slices.Contains([]string{"default", "bridge", "none", "host"}, next.Network) ||
@@ -122,7 +122,6 @@ func (x *change) prepareRun(e engine) bool {
 	x.run = &next
 	x.resolved = next.imageID
 	x.before, x.after = "run", "rebuild"
-	x.pins = next.Ports
 	return true
 }
 
@@ -132,6 +131,7 @@ func (s runSpec) configure(config, host map[string]json.RawMessage) {
 	host["Binds"], _ = json.Marshal(s.Binds)
 	host["NetworkMode"], _ = json.Marshal(s.Network)
 	host["RestartPolicy"], _ = json.Marshal(s.restart)
+	host["PortBindings"], _ = json.Marshal(s.Ports)
 	exposed := map[string]struct{}{}
 	json.Unmarshal(config["ExposedPorts"], &exposed)
 	if exposed == nil {

@@ -7,6 +7,15 @@ import (
 	"time"
 )
 
+func (s *Signals) observeAt(line []byte, now time.Time) {
+	var e signalEvent
+	if changed, err := parseEvent(line, &e); err != nil {
+		s.Invalidate()
+	} else if changed {
+		s.record(e, now)
+	}
+}
+
 func TestDockerSignals(t *testing.T) {
 	var s Signals
 	id := strings.Repeat("a", 64)

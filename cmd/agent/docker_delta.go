@@ -40,7 +40,7 @@ func (d *dockerSession) heartbeat(now time.Time) []byte {
 
 type dockerFrame struct {
 	Edit   []*pb.DockerEdit
-	Full   *[]dockerdiscovery.Container
+	Full   bool
 	Upsert []dockerdiscovery.Container
 	Remove []string
 }
@@ -80,7 +80,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 			}
 		}
 		if s.last == nil || s.failure != "" || force || now.Sub(s.fullAt) >= time.Hour {
-			frame.Full = &rows
+			frame.Full = true
 		} else {
 			byID := make(map[string]int, len(s.last))
 			for i, r := range s.last {
@@ -108,12 +108,12 @@ func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Containe
 	var data []byte
 	if rows != nil {
 		report := &pb.DockerReport{Sampled: now.Unix(), Edits: frame.Edit, Removed: frame.Remove}
-		if frame.Full == nil {
+		if !frame.Full {
 			report.Rows = dockerdiscovery.ReportRows(frame.Upsert)
 			data, _ = proto.Marshal(report)
 		}
-		if frame.Full != nil || len(data) > 512<<10 {
-			frame.Full = &rows
+		if frame.Full || len(data) > 512<<10 {
+			frame.Full = true
 			data, _ = proto.Marshal(&pb.DockerReport{Full: true, Rows: dockerdiscovery.ReportRows(rows), Epoch: s.epoch, Sampled: now.Unix()})
 		}
 	}
@@ -123,7 +123,7 @@ func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Containe
 	if len(data) > 512<<10 {
 		return s.fail("limit", force)
 	}
-	if frame.Full != nil {
+	if frame.Full {
 		s.fullAt = now
 	}
 	s.seq++

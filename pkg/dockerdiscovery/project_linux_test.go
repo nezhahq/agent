@@ -193,9 +193,9 @@ func TestComposeAdmission(t *testing.T) {
 	reject("compose_path")
 	delete(labels, compose+"project.config_files")
 	reject("compose_labels")
-	op = DockerOperation{ID: id, Name: op.Name, Action: "policy", Value: "always"}
+	op = DockerOperation{ID: id, Name: op.Name, Action: "run"}
 	reject("")
-	op.Action, op.Value = "stop", ""
+	op.Action = "stop"
 	x = change{DockerOperation: op}
 	if !x.prepare(e) || !x.compose || x.file != nil {
 		t.Fatal("lifecycle must only require Engine")
@@ -258,16 +258,20 @@ func TestControlDeleteReconciliation(t *testing.T) {
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			old, next := strings.Repeat("a", 64), strings.Repeat("b", 64)
+			ports := func(port string) map[string][]binding {
+				return map[string][]binding{"80/tcp": {{"127.0.0.1", port}, {"::1", port}}}
+			}
 			x := change{
-				DockerOperation: DockerOperation{ID: old, Name: "web", Action: "port"},
-				pins:            map[string][]binding{"80/tcp": {{"127.0.0.1", "8081"}}},
+				DockerOperation: DockerOperation{ID: old, Name: "web", Action: "run"},
+				run:             &runSpec{Name: "web", Network: "bridge", Ports: ports("8081")},
 				raw:             map[string]json.RawMessage{"Config": json.RawMessage("{}"), "HostConfig": json.RawMessage("{}")},
 			}
 			x.info.Image = "sha256:" + strings.Repeat("c", 64)
+			x.run.imageID = x.info.Image
 			x.info.State.Status = "running"
 			x.info.HostConfig.NetworkMode = "bridge"
 			x.info.HostConfig.ReadonlyRootfs = true
-			x.info.HostConfig.PortBindings = map[string][]binding{"80/tcp": {{"127.0.0.1", "8080"}}}
+			x.info.HostConfig.PortBindings = ports("8080")
 			oldName, oldState, nextState := "web", "running", "created"
 			var deletes int
 			h := scriptedEngine(func(r *http.Request) (int, any) {
@@ -285,6 +289,10 @@ func TestControlDeleteReconciliation(t *testing.T) {
 					case "rename":
 						oldName = r.URL.Query().Get("name")
 					case "create":
+						var body inspection
+						if json.NewDecoder(r.Body).Decode(&body) != nil || !reflect.DeepEqual(body.HostConfig.PortBindings, ports("8081")) {
+							t.Fatal("replacement lost a port binding")
+						}
 						return 201, map[string]string{"Id": next}
 					case "start":
 						if isOld {
@@ -319,7 +327,7 @@ func TestControlDeleteReconciliation(t *testing.T) {
 					}
 					id, name, state, port = old, oldName, oldState, "8080"
 				}
-				return 200, map[string]any{"Id": id, "Image": x.info.Image, "Name": "/" + name, "State": map[string]string{"Status": state}, "HostConfig": hostSettings{NetworkMode: "bridge", ReadonlyRootfs: true, PortBindings: map[string][]binding{"80/tcp": {{"127.0.0.1", port}}}}}
+				return 200, map[string]any{"Id": id, "Image": x.info.Image, "Name": "/" + name, "State": map[string]string{"Status": state}, "HostConfig": hostSettings{NetworkMode: "bridge", ReadonlyRootfs: true, PortBindings: ports(port)}}
 			})
 			result := x.apply(engine{&http.Client{Transport: h}, t.Context(), func() bool { return true }})
 			if result != tc.result || deletes != 1 {
