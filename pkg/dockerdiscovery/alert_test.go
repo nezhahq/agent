@@ -140,3 +140,28 @@ func TestAlertEvidence(t *testing.T) {
 		t.Fatal("engine evidence")
 	}
 }
+
+func TestOOMMustPrecedeExit(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	for _, age := range []time.Duration{time.Second, time.Hour} {
+		var s Signals
+		now := time.Unix(100, 0)
+		send := func(action string, delta time.Duration) {
+			now = now.Add(delta)
+			s.observeAt([]byte(fmt.Sprintf(`{"Type":"container","Action":%q,"Actor":{"ID":%q,"Attributes":{"signal":"15","exitCode":"0"}},"timeNano":%d}`, action, id, now.UnixNano())), now)
+		}
+		send("oom", 0)
+		s.Apply([]Container{{ID: id, State: "running"}})
+		send("kill", age)
+		send("die", time.Second)
+		send("stop", time.Second)
+		recent := age == time.Second
+		if s.byID[id].crash != recent {
+			t.Errorf("OOM age %v, crash %v", age, s.byID[id].crash)
+		}
+		send("start", 30*time.Second)
+		if (s.byID[id].restarts != "") != recent {
+			t.Errorf("OOM age %v, restarts %q", age, s.byID[id].restarts)
+		}
+	}
+}

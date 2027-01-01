@@ -93,6 +93,7 @@ func TestRunReplacement(t *testing.T) {
 				json.Unmarshal([]byte(`{"Networks":{"bridge":{}}}`), &old.NetworkSettings)
 				next := old
 				next.ID, next.Name, next.State.Status = strings.Repeat("b", 64), "/api", "created"
+				next.State.StartedAt = "2026-12-30T00:00:00Z"
 				next.HostConfig.Binds, next.Mounts = nil, nil
 				switch drift {
 				case "volume":
@@ -166,5 +167,97 @@ func TestRunReplacement(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestRunMountOrder(t *testing.T) {
+	id := strings.Repeat("a", 64)
+	var mu sync.Mutex
+	a, b := map[string]any{"Name": "data", "Destination": "/data", "RW": true, "Mode": "z"}, map[string]any{"Name": "logs", "Destination": "/logs"}
+	rows := []any{a, b}
+	restart := "no"
+	socket := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == "POST" {
+			restart = "always"
+			w.Write([]byte("{}"))
+			return
+		}
+		json.NewEncoder(w).Encode(map[string]any{"Id": id, "Name": "/web", "Config": map[string]string{"Image": "web:v1"}, "HostConfig": hostSettings{RestartPolicy: policy{Name: restart}}, "Mounts": rows, "State": map[string]string{"Status": "exited"}})
+	}))
+	var c Controller
+	q := DockerRequest{DockerOperation: DockerOperation{ID: id, Name: "web", Action: "run"}, Request: strings.Repeat("d", 32), Expires: time.Now().Unix() + 10}
+	send := func(want string) DockerReply {
+		r := c.Handle(t.Context(), socket, q, func() bool { return true })
+		if r.Code != want {
+			t.Fatalf("wanted %s got %s", want, r.Code)
+		}
+		return r
+	}
+	src := send("source")
+	q.YAML = strings.Replace(src.YAML, `"no"`, `"always"`, 1)
+	q.Revision = src.Revision
+	for k, v := range map[string]any{"Name": "other", "Destination": "/other", "RW": false, "Mode": "Z"} {
+		mu.Lock()
+		old := a[k]
+		a[k] = v
+		mu.Unlock()
+		send("conflict")
+		mu.Lock()
+		a[k] = old
+		mu.Unlock()
+	}
+	mu.Lock()
+	rows[0], rows[1] = rows[1], rows[0]
+	mu.Unlock()
+	q.Token = send("preview").Token
+	mu.Lock()
+	rows[0], rows[1] = rows[1], rows[0]
+	mu.Unlock()
+	send("done")
+}
+
+func TestRunSwitchDefaults(t *testing.T) {
+	oldID, newID := "sha256:"+strings.Repeat("a", 64), "sha256:"+strings.Repeat("b", 64)
+	for _, field := range []string{"Cmd", "Entrypoint", "WorkingDir", "Healthcheck"} {
+		t.Run(field, func(t *testing.T) {
+			values := func(s string) any {
+				switch field {
+				case "WorkingDir":
+					return "/" + s
+				case "Healthcheck":
+					return map[string]any{"Test": []string{"CMD", s}}
+				default:
+					return []string{s}
+				}
+			}
+			source := map[string]any{field: values("old")}
+			h := scriptedEngine(func(r *http.Request) (int, any) {
+				if strings.Contains(r.URL.Path, oldID) {
+					return 200, map[string]any{"Id": oldID, "Config": source}
+				}
+				return 200, map[string]any{"Id": newID, "Config": map[string]any{field: values("new")}}
+			})
+			e := engine{&http.Client{Transport: h}, t.Context(), func() bool { return true }}
+			for _, v := range []string{"old", "override"} {
+				x := change{DockerOperation: DockerOperation{Name: "web"}}
+				x.info.Image, x.info.Config.Image = oldID, "web:v1"
+				x.info.HostConfig.RestartPolicy.Name = "no"
+				x.info.HostConfig.NetworkMode = "bridge"
+				json.Unmarshal([]byte(`{"Networks":{"bridge":{}}}`), &x.info.NetworkSettings)
+				raw, _ := json.Marshal(map[string]any{field: values(v)})
+				json.Unmarshal(raw, &x.info.Config)
+				x.raw = map[string]json.RawMessage{"Config": raw}
+				if !x.prepareRun(e) {
+					t.Fatal("source")
+				}
+				x.Revision = x.revision
+				x.YAML = strings.Replace(string(x.beforeYAML), "web:v1", "web:v2", 1)
+				if x.prepareRun(e) != (v == "override") {
+					t.Errorf("unexpected admission for %s", v)
+				}
+			}
+		})
 	}
 }

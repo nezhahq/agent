@@ -1,6 +1,7 @@
 package dockerdiscovery
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -45,6 +46,30 @@ func (s runSpec) matchesOptions(r inspection) bool {
 	h := r.HostConfig
 	return s.Network == h.NetworkMode && sameEnv(s.Env, r.Config.Env) &&
 		slices.Equal(s.Binds, h.Binds) && maps.EqualFunc(s.Ports, h.PortBindings, slices.Equal[[]binding])
+}
+
+type launchSettings struct {
+	Cmd, Entrypoint []string
+	WorkingDir      string
+	Healthcheck     map[string]json.RawMessage
+}
+
+// Inspect merges image defaults into the effective container settings. If
+// defaults change, only replay values distinguishable from those defaults.
+func (current launchSettings) canReplay(from, to launchSettings) bool {
+	if !slices.Equal(from.Cmd, to.Cmd) && (len(current.Cmd) == 0 || slices.Equal(current.Cmd, from.Cmd)) ||
+		!slices.Equal(from.Entrypoint, to.Entrypoint) && (len(current.Entrypoint) == 0 || slices.Equal(current.Entrypoint, from.Entrypoint)) ||
+		from.WorkingDir != to.WorkingDir && (current.WorkingDir == "" || current.WorkingDir == from.WorkingDir || current.WorkingDir == "/" && from.WorkingDir == "") {
+		return false
+	}
+	for _, fields := range []map[string]json.RawMessage{from.Healthcheck, to.Healthcheck} {
+		for key := range fields {
+			if !bytes.Equal(from.Healthcheck[key], to.Healthcheck[key]) && (current.Healthcheck[key] == nil || bytes.Equal(current.Healthcheck[key], from.Healthcheck[key])) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func (x *change) prepareRun(e engine) bool {
@@ -101,19 +126,27 @@ func (x *change) prepareRun(e engine) bool {
 	if next.Restart != before.Restart {
 		next.restart = policy{Name: next.Restart}
 	}
-	var image struct {
+	type imageInfo struct {
 		ID     string
 		Config struct {
+			launchSettings
 			Env     []string
 			Volumes map[string]struct{}
 		}
 	}
+	var image imageInfo
 	if !e.call("GET", "/images/"+url.PathEscape(next.Image)+"/json", nil, &image) || !strings.HasPrefix(image.ID, "sha256:") || !validID(image.ID[7:]) {
 		return false
 	}
 	if next.Image == before.Image && image.ID != r.Image {
 		x.conflict = true
 		return false
+	}
+	if image.ID != r.Image {
+		var old imageInfo
+		if !e.call("GET", "/images/"+r.Image+"/json", nil, &old) || old.ID != r.Image || !r.Config.canReplay(old.Config.launchSettings, image.Config.launchSettings) {
+			return false
+		}
 	}
 	if !next.bindDefaults(r, image.Config.Env, image.Config.Volumes) {
 		return false

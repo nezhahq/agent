@@ -204,7 +204,7 @@ func TestComposeAdmission(t *testing.T) {
 
 func TestComposeVerifiedMembers(t *testing.T) {
 	p := projectOperation{name: "shop", service: "web", replicas: 2, originalReplicas: replicas{
-		"old-id": {"web-1", "running"}, "b": {"web-2", "running"}, "c": {"web-3", "exited"},
+		"old-id": {name: "web-1", state: "running"}, "b": {name: "web-2", state: "running"}, "c": {name: "web-3", state: "exited"},
 	}}
 	var preview, done DockerReply
 	p.summary(&preview)
@@ -212,7 +212,7 @@ func TestComposeVerifiedMembers(t *testing.T) {
 		!reflect.DeepEqual(preview.Affected, []string{"web-1", "web-2", "web-3"}) || len(preview.Removed)+len(preview.Added) != 0 {
 		t.Fatal(preview)
 	}
-	p.verifiedReplicas = replicas{"new-id": {"web-1", "running"}, "d": {"web-4", "running"}}
+	p.verifiedReplicas = replicas{"new-id": {name: "web-1", state: "running"}, "d": {name: "web-4", state: "running"}}
 	p.summary(&done)
 	if !reflect.DeepEqual(done.Affected, preview.Affected) || !reflect.DeepEqual(done.Removed, []string{"web-2", "web-3"}) || !reflect.DeepEqual(done.Added, []string{"web-4"}) {
 		t.Fatal(done)
@@ -254,7 +254,7 @@ func TestComposeFiles(t *testing.T) {
 
 func TestControlDeleteReconciliation(t *testing.T) {
 	for _, tc := range []struct{ mode, result string }{
-		{"removed", "done"}, {"kept", "uncertain"}, {"unknown", "uncertain"}, {"rollback-failed", "uncertain"}, {"rollback", "reverted"},
+		{"restart-between", "done"}, {"restart-at-delete", "uncertain"}, {"removed", "done"}, {"kept", "uncertain"}, {"unknown", "uncertain"}, {"rollback-failed", "uncertain"}, {"rollback", "reverted"},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			old, next := strings.Repeat("a", 64), strings.Repeat("b", 64)
@@ -273,7 +273,8 @@ func TestControlDeleteReconciliation(t *testing.T) {
 			x.info.HostConfig.ReadonlyRootfs = true
 			x.info.HostConfig.PortBindings = ports("8080")
 			oldName, oldState, nextState := "web", "running", "created"
-			var deletes int
+			var deletes, runningReads int
+			start := "start1"
 			h := scriptedEngine(func(r *http.Request) (int, any) {
 				isOld := strings.Contains(r.URL.Path, old)
 				action := filepath.Base(r.URL.Path)
@@ -311,7 +312,16 @@ func TestControlDeleteReconciliation(t *testing.T) {
 					if r.URL.Query().Get("v") != "0" || r.URL.Query().Get("force") != "0" {
 						t.Fatal("unsafe removal")
 					}
+					if isOld && tc.mode == "restart-between" && runningReads < 4 {
+						t.Error("deleted backup without two observations of second start and final check")
+					}
+					if isOld && tc.mode == "restart-at-delete" {
+						t.Error("deleted original after a late restart")
+					}
 					deletes++
+					if tc.mode == "restart-between" || tc.mode == "restart-at-delete" {
+						return 204, nil
+					}
 					if !isOld && tc.mode == "rollback" {
 						return 204, nil
 					}
@@ -326,13 +336,82 @@ func TestControlDeleteReconciliation(t *testing.T) {
 						return 0, nil
 					}
 					id, name, state, port = old, oldName, oldState, "8080"
+					if tc.mode == "restart-at-delete" && nextState == "running" {
+						start = "start2"
+					}
+				} else if state == "running" {
+					runningReads++
+					if tc.mode == "restart-between" && runningReads == 2 {
+						start = "start2"
+					}
 				}
-				return 200, map[string]any{"Id": id, "Image": x.info.Image, "Name": "/" + name, "State": map[string]string{"Status": state}, "HostConfig": hostSettings{NetworkMode: "bridge", ReadonlyRootfs: true, PortBindings: ports(port)}}
+				return 200, map[string]any{"Id": id, "Image": x.info.Image, "Name": "/" + name, "State": map[string]string{"Status": state, "StartedAt": start}, "HostConfig": hostSettings{NetworkMode: "bridge", ReadonlyRootfs: true, PortBindings: ports(port)}}
 			})
 			result := x.apply(engine{&http.Client{Transport: h}, t.Context(), func() bool { return true }})
+			if tc.mode == "restart-at-delete" && result == "uncertain" && deletes == 0 {
+				return
+			}
 			if result != tc.result || deletes != 1 {
 				t.Fatal(result, deletes)
 			}
 		})
+	}
+}
+
+func TestComposeRevertedImage(t *testing.T) {
+	for _, moved := range []bool{false, true} {
+		f := projectFixture(t)
+		old, newHash := strings.Repeat("a", 64), strings.Repeat("b", 64)
+		x := change{}
+		x.info.Config.Labels = map[string]string{compose + "config-hash": old}
+		x.resolved = newHash
+		p := &x.projectOperation
+		p.name, p.service, p.paths, p.dir = "demo", "web", f.path, filepath.Dir(f.path)
+		p.file, p.files, p.replicas = f, []*projectFile{f}, 1
+		p.docker = filepath.Join(p.dir, "docker")
+		if err := os.WriteFile(p.docker, []byte("#!/bin/sh\ngrep -q old compose.yaml\n"), 0700); err != nil {
+			t.Fatal(err)
+		}
+		step := 0
+		e := engine{&http.Client{Transport: scriptedEngine(func(r *http.Request) (int, any) {
+			step++
+			hash, id, img := old, old, old
+			if step == 3 || step == 4 {
+				hash, id, img = newHash, newHash, newHash
+			}
+			if step > 4 {
+				id = strings.Repeat("c", 64)
+				if moved {
+					img = newHash
+				}
+			}
+			return 200, []map[string]any{{"ID": id, "ImageID": "sha256:" + img, "Names": []string{"/web"}, "State": "running", "Labels": map[string]string{compose + "project": "demo", compose + "service": "web", compose + "container-number": "1", compose + "config-hash": hash, compose + "project.working_dir": p.dir, compose + "project.config_files": p.paths}}}
+		})}, t.Context(), func() bool { return true }}
+		p.originalReplicas = p.members(e, old)
+		want := "reverted"
+		if moved {
+			want = "uncertain"
+		}
+		if got := x.deploy(e, e); got != want || !p.intact(false) {
+			t.Errorf("moved=%v got %s", moved, got)
+		}
+	}
+}
+
+func TestComposeScope(t *testing.T) {
+	f := projectFixture(t)
+	p := projectOperation{dir: filepath.Dir(f.path), file: f, files: []*projectFile{f}, service: "web"}
+	p.docker = filepath.Join(p.dir, "docker")
+	if err := os.WriteFile(p.docker, []byte("#!/bin/sh\ncat\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	f.before = []byte(`{"services":{"web":{"image":"a","scale":1},"worker":{"image":"a"}}}`)
+	f.after = []byte(`{"services":{"web":{"image":"b","scale":1},"worker":{"image":"a"}}}`)
+	if p.targetCount(t.Context()) != 1 {
+		t.Fatal("target-only edit")
+	}
+	f.after = []byte(`{"services":{"web":{"image":"b","scale":1},"worker":{"image":"b"}}}`)
+	if p.targetCount(t.Context()) != 0 {
+		t.Fatal("cross-service edit accepted")
 	}
 }

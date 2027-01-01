@@ -19,11 +19,12 @@ type signalEvent struct {
 	TimeNano int64 `json:"timeNano,omitempty"`
 }
 type signalState struct {
-	crash, died, manual, oom bool
-	restarts                 string
-	started                  int64
-	last                     int64
-	seq                      uint64
+	crash, died, manual bool
+	oom                 int64
+	restarts            string
+	started             int64
+	last                int64
+	seq                 uint64
 }
 type Signals struct {
 	mu         sync.Mutex
@@ -72,6 +73,10 @@ func (s *Signals) record(e signalEvent, now time.Time) {
 	if e.TimeNano <= v.last {
 		return
 	}
+	// A previous OOM cannot explain a later, independent shutdown.
+	if e.TimeNano-v.oom > int64(30*time.Second) {
+		v.oom = 0
+	}
 	switch e.Action {
 	case "start":
 		// Automatic restarts normally have no explicit restart event.
@@ -80,7 +85,7 @@ func (s *Signals) record(e signalEvent, now time.Time) {
 			times = append(times, strconv.FormatInt(e.TimeNano/1e9, 10))
 			v.restarts = strings.Join(times[max(0, len(times)-16):], " ")
 		}
-		v.crash, v.manual, v.died, v.oom = false, false, false, false
+		v.crash, v.manual, v.died, v.oom = false, false, false, 0
 		v.started = e.TimeNano / 1e9
 	case "restart":
 		// Docker may emit restart just after start. It is not itself a start.
@@ -88,10 +93,10 @@ func (s *Signals) record(e signalEvent, now time.Time) {
 			v.started = 0
 		}
 	case "oom":
-		v.oom = true
+		v.oom = e.TimeNano
 		v.manual = false
 	case "die":
-		v.manual = v.manual && !v.oom && e.TimeNano-v.last <= int64(30*time.Second)
+		v.manual = v.manual && v.oom == 0 && e.TimeNano-v.last <= int64(30*time.Second)
 		v.started = 0
 		v.died = true
 		code := 0
@@ -99,7 +104,7 @@ func (s *Signals) record(e signalEvent, now time.Time) {
 			code, _ = strconv.Atoi(e.Actor.Attributes.Exit)
 		}
 		// Do not infer intent from a signal exit, especially SIGTERM or SIGKILL.
-		v.crash = !v.manual && (v.oom || code > 0 && code < 128)
+		v.crash = !v.manual && (v.oom != 0 || code > 0 && code < 128)
 	case "kill":
 		// A signal such as SIGHUP may only reload configuration. Only a
 		// nearby die can confirm termination, and OOM takes precedence.
@@ -110,10 +115,10 @@ func (s *Signals) record(e signalEvent, now time.Time) {
 				return
 			}
 		}
-		v.manual = !v.oom
+		v.manual = v.oom == 0
 	case "stop":
 		v.started = 0
-		if !v.oom {
+		if v.oom == 0 {
 			v.manual = true
 			v.crash = false
 		}

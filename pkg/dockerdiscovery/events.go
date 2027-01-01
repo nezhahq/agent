@@ -4,6 +4,8 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
+	"log"
 	"net/http"
 	"net/url"
 	"path/filepath"
@@ -50,6 +52,7 @@ func events(ctx context.Context, socket string, signal func(bool), dirty chan<- 
 	}
 	signal(true)
 	scanner := bufio.NewScanner(resp.Body)
+	scanner.Buffer(nil, maxBody+1)
 	for scanner.Scan() {
 		var event signalEvent
 		changed, err := parseEvent(scanner.Bytes(), &event)
@@ -65,6 +68,9 @@ func events(ctx context.Context, socket string, signal func(bool), dirty chan<- 
 			default:
 			}
 		}
+	}
+	if errors.Is(scanner.Err(), bufio.ErrTooLong) {
+		log.Printf("Docker event exceeds %d bytes, resetting stream", maxBody)
 	}
 }
 

@@ -41,6 +41,9 @@ volumes. Changing only the restart policy uses the Engine update API. Other
 changes recreate the container and discard writable-layer changes. Back up
 first. The Agent refuses unsafe replays such as anonymous volumes or privileged
 containers. A replacement for a stopped container stays in the created state.
+When switching images, the Agent compares both images' startup defaults.
+It refuses an ambiguous change to the command, entrypoint, working directory
+or health check instead of turning an inherited default into an override.
 
 ## Compose
 
@@ -68,7 +71,8 @@ runs compose up for the chosen service without pulling, building or starting
 dependencies. A positive scale or deploy.replicas in the merged configuration
 sets the requested count. Otherwise the existing count is retained, including
 stopped replicas, which may start. Only a verified deployment reports added
-and removed names. Changes to other services are saved only.
+and removed names. Before saving, the Agent rejects edits that change other
+services in the resolved Compose configuration. Edit one service at a time.
 Do not run concurrent deployments. Keep independent backups.
 
 A reverted result means recovery was checked. If a response is missing, times

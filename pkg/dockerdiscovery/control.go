@@ -96,6 +96,7 @@ type inspection struct {
 		Health                        *struct{ Status string }
 	}
 	Config struct {
+		launchSettings
 		Env     []string
 		Image   string
 		Labels  map[string]string
@@ -308,6 +309,16 @@ func (x *change) prepare(e engine) bool {
 	if json.Unmarshal(data, &x.raw) != nil {
 		return false
 	}
+	// Inspect can reorder mounts. Canonicalize once for both revision and
+	// confirmation, preserving all attributes, including unknown fields.
+	if len(r.Mounts) > 1 {
+		var mounts []map[string]json.RawMessage
+		if json.Unmarshal(x.raw["Mounts"], &mounts) != nil {
+			return false
+		}
+		slices.SortFunc(mounts, func(a, b map[string]json.RawMessage) int { return bytes.Compare(a["Destination"], b["Destination"]) })
+		x.raw["Mounts"], _ = json.Marshal(mounts)
+	}
 	if x.Action == "compose" {
 		return x.compose && x.project(e)
 	}
@@ -377,40 +388,46 @@ func healthy(r inspection) bool {
 // "starting" and transport loss are not failed health checks. Never tear
 // down a replacement just because the verification budget ran out.
 func (e engine) verify(id, name string, live bool, want *policy) verification {
+	result, _ := e.verifyStart(id, name, live, want)
+	return result
+}
+
+func (e engine) verifyStart(id, name string, live bool, want *policy) (verification, string) {
 	ctx, cancel := context.WithTimeout(e.ctx, 12*time.Second)
 	defer cancel()
 	e.ctx = ctx
+	var started string
 	stable := false
 	for ctx.Err() == nil {
 		r, ok := e.inspect(id)
 		if !ok || r.Name != "/"+name || want != nil && r.HostConfig.RestartPolicy != *want {
-			return pending
+			return pending, ""
 		}
 		switch {
 		case !live:
 			if r.State.Status == "exited" {
-				return verified
+				return verified, ""
 			}
 			if want != nil || r.State.Status != "running" {
-				return pending
+				return pending, ""
 			}
 		case healthy(r):
-			if stable {
-				return verified
+			if stable && r.State.StartedAt == started {
+				return verified, started
 			}
-			stable = true
+			started, stable = r.State.StartedAt, true
 		case r.State.Status == "exited" || r.State.Status == "running" && r.State.Health != nil && r.State.Health.Status == "unhealthy":
-			return failed
+			return failed, ""
 		default:
 			stable = false
 		}
 		select {
 		case <-ctx.Done():
-			return pending
+			return pending, ""
 		case <-time.After(250 * time.Millisecond):
 		}
 	}
-	return pending
+	return pending, ""
 }
 
 // Docker can keep stopping after the HTTP request times out. Only read
@@ -427,8 +444,14 @@ func (e engine) stop(id, name string) bool {
 }
 
 func (e engine) remove(id, name string) bool {
+	return e.removeIf(id, name, nil)
+}
+func (e engine) removeIf(id, name string, check func() bool) bool {
 	r, ok := e.inspect(id)
 	if !ok || r.Name != "/"+name || r.State.Status != "exited" && r.State.Status != "created" {
+		return false
+	}
+	if check != nil && !check() {
 		return false
 	}
 	if e.call("DELETE", "/containers/"+id+"?force=0&v=0", nil, nil) {
@@ -581,15 +604,16 @@ func (x *change) replace(e, recovery engine) string {
 				}
 			}
 			if len(next.Warnings) == 0 && status >= 200 && status < 300 {
-				switch e.verify(next.ID, newName, true, nil) {
+				result, started := e.verifyStart(next.ID, newName, true, nil)
+				switch result {
 				case pending:
 					return "uncertain"
 				case verified:
 					verifiedNext := func(client engine) bool {
 						r, ok := client.inspect(next.ID)
-						return ok && healthy(r) && x.run.matches(r)
+						return ok && started != "" && r.State.StartedAt == started && healthy(r) && x.run.matches(r)
 					}
-					if verifiedNext(e) && e.remove(x.ID, backup) && verifiedNext(recovery) {
+					if e.removeIf(x.ID, backup, func() bool { return verifiedNext(e) }) && verifiedNext(recovery) {
 						return "done"
 					}
 					return "uncertain"

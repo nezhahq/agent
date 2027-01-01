@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -128,5 +130,114 @@ func TestDockerOptOutAndLateSocket(t *testing.T) {
 	publishRuntimeConfig(model.AgentConfig{DisableDocker: true})
 	if controlEnabled(offer) || discoverySocket() != "" {
 		t.Fatal("full opt-out")
+	}
+}
+
+type controlStream struct {
+	pb.NezhaService_RequestTaskClient
+	ctx     context.Context
+	replies chan *pb.DockerResponse
+}
+
+func (s controlStream) Context() context.Context { return s.ctx }
+func (s controlStream) CloseSend() error         { return nil }
+func (s controlStream) Send(r *pb.TaskResult) error {
+	if r.Type == controlType {
+		var reply pb.DockerResponse
+		if err := proto.Unmarshal(r.Payload, &reply); err != nil {
+			return err
+		}
+		s.replies <- &reply
+	}
+	return nil
+}
+
+func TestDockerRecoveryDoesNotBlockReconnect(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip()
+	}
+	old := runtimeConfigSnapshot.Load()
+	defer runtimeConfigSnapshot.Store(old)
+	publishRuntimeConfig(model.AgentConfig{})
+	t.Setenv("NDM_DOCKER_PROXY", "")
+	os.Unsetenv("NDM_DOCKER_PROXY")
+	sock := filepath.Join(t.TempDir(), "ctl")
+	t.Setenv("NDM_DOCKER_SOCKET", sock)
+	l, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("a", 64)
+	var writes atomic.Int32
+	entered := make(chan struct{})
+	release := make(chan struct{})
+	srv := http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == "POST":
+			if writes.Add(1) == 1 {
+				close(entered)
+			}
+			<-release
+		case strings.HasSuffix(r.URL.Path, id+"/json"):
+			status := "running"
+			if writes.Load() > 0 {
+				status = "exited"
+			}
+			w.Write([]byte(`{"ID":"` + id + `","Name":"/web","State":{"Status":"` + status + `"}}`))
+		case r.URL.Path == "/events":
+			<-r.Context().Done()
+		default:
+			w.Write([]byte("[]"))
+		}
+	})}
+	go srv.Serve(l)
+	defer srv.Close()
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	o := dockerOffer{protected: true, socket: sock, header: metadata.Pairs(dockerCapability, "2", "nezha-docker-control", "1")}
+	replies := make(chan *pb.DockerResponse, 4)
+	begin := func() (*connectionSession, chan *pb.DockerCommand) {
+		s := newConnectionSession(t.Context())
+		tasks := o.bind(s, controlStream{ctx: s.requestTaskContext, replies: replies})
+		return s, tasks.stream.(*dockerStream).state.ops
+	}
+	s, ops := begin()
+	send := func(ops chan *pb.DockerCommand, request string) {
+		ops <- &pb.DockerCommand{Request: strings.Repeat(request, 32), Action: "stop", Name: "web", Id: id, Expires: time.Now().Unix() + 10}
+	}
+	send(ops, "a")
+	deadline := time.After(4 * time.Second)
+	select {
+	case <-entered:
+	case <-deadline:
+		t.Fatal("no mutation")
+	}
+	done := make(chan struct{})
+	go reconnectAfterSessionExit(s, sessionShutdown{graceContext: t.Context(), cause: context.Canceled}, func() { close(done) })
+	select {
+	case <-done:
+	case <-deadline:
+		t.Fatal("reconnect waited for blocked mutation")
+	}
+	next, q := begin()
+	defer next.stopAndWait(t.Context(), context.Canceled)
+	for {
+		send(q, "b")
+		select {
+		case reply := <-replies:
+			if reply.Request != strings.Repeat("b", 32) {
+				t.Fatal("old result leaked")
+			}
+			if reply.Code == "refused" && writes.Load() == 1 {
+				return
+			}
+			if reply.Code != "conflict" {
+				t.Fatal(reply.Code)
+			}
+			unblock()
+			time.Sleep(time.Millisecond)
+		case <-deadline:
+			t.Fatal("did not finish recovery")
+		}
 	}
 }

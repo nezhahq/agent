@@ -67,3 +67,24 @@ func TestDockerMalformedEventRevokesStart(t *testing.T) {
 		t.Fatal("did not recover", rows)
 	}
 }
+
+func TestDockerLargeEvents(t *testing.T) {
+	for _, size := range []int{80 << 10, maxBody + 1} {
+		id := strings.Repeat("a", 64)
+		sock := startSocket(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			for idx, i := range []string{id, strings.Repeat("b", 64)} {
+				n := 0
+				if idx == 0 {
+					n = size
+				}
+				fmt.Fprintf(w, `{"Type":"container","Action":"start","Actor":{"ID":%q,"Attributes":{"label":%q}},"timeNano":%d}`+"\n", i, strings.Repeat("L", n), time.Now().UnixNano())
+			}
+		}))
+		var s Signals
+		large := size > maxBody
+		events(t.Context(), sock, func(bool) {}, nil, &s)
+		if !large && s.Sequence() != 2 || large && s.Sequence() != 0 {
+			t.Errorf("oversize=%v, received %d events", large, s.Sequence())
+		}
+	}
+}

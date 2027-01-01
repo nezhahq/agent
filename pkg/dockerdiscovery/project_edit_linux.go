@@ -86,18 +86,25 @@ func (p *projectOperation) hash(ctx context.Context, data []byte) string {
 // Let Compose resolve overrides, interpolation and deployment replicas.
 // Preserve a CLI-only scale when the merged project specifies no count.
 func (p *projectOperation) targetCount(ctx context.Context) int {
-	out, ok := p.run(ctx, p.file.after, "config", "--format", "json", "--", p.service)
-	var project struct {
-		Services map[string]struct {
-			Scale  *int
-			Deploy struct{ Replicas *int }
+	// Validate the full effective service set, including inactive profiles.
+	// Applying only one service must not leave another with a stale config hash.
+	siblings := func(input []byte) (json.RawMessage, map[string]json.RawMessage) {
+		out, ok := p.run(ctx, input, "--profile", "*", "config", "--format", "json")
+		var project struct{ Services map[string]json.RawMessage }
+		if !ok || json.Unmarshal(out, &project) != nil {
+			return nil, nil
 		}
+		target := project.Services[p.service]
+		delete(project.Services, p.service)
+		return target, project.Services
 	}
-	if !ok || json.Unmarshal(out, &project) != nil {
-		return 0
+	old, before := siblings(p.file.before)
+	next, after := siblings(p.file.after)
+	var service struct {
+		Scale  *int
+		Deploy struct{ Replicas *int }
 	}
-	service, ok := project.Services[p.service]
-	if !ok {
+	if old == nil || !maps.EqualFunc(before, after, slices.Equal[json.RawMessage]) || json.Unmarshal(next, &service) != nil {
 		return 0
 	}
 	if count := cmp.Or(service.Scale, service.Deploy.Replicas); count != nil {
@@ -107,7 +114,12 @@ func (p *projectOperation) targetCount(ctx context.Context) int {
 	return p.overrideScale
 }
 
-type replicas map[string]struct{ name, state string } // Engine ID to member, including stopped replicas.
+type replica struct {
+	name, state, image string
+	number             int
+}
+
+type replicas map[string]replica // Engine ID to member, including stopped replicas.
 
 // A replacement can change ID while retaining the same monitored name.
 // Only a verified deployment can retire names from the original service.
@@ -135,9 +147,9 @@ func (p *projectOperation) summary(reply *DockerReply) {
 // replacement. Do not edit while the service membership is changing.
 func (p *projectOperation) members(e engine, hash string) replicas {
 	var rows []struct {
-		ID, State string
-		Names     []string
-		Labels    map[string]string
+		ID, State, ImageID string
+		Names              []string
+		Labels             map[string]string
 	}
 	if !e.call("GET", "/containers/json?all=1", nil, &rows) {
 		return nil
@@ -167,7 +179,7 @@ func (p *projectOperation) members(e engine, hash string) replicas {
 			return nil
 		}
 		seen[number], names[name] = true, true
-		ids[r.ID] = struct{ name, state string }{name, r.State}
+		ids[r.ID] = replica{name, r.State, r.ImageID, number}
 	}
 	return ids
 }
@@ -305,6 +317,23 @@ func (rows replicas) running(count int) bool {
 	return len(rows) == count
 }
 
+// A Compose config hash does not identify the image behind a mutable tag.
+func (rows replicas) restored(original replicas) bool {
+	if !rows.running(len(original)) {
+		return false
+	}
+	images := make(map[int]string, len(original))
+	for _, r := range original {
+		images[r.number] = r.image
+	}
+	for _, r := range rows {
+		if r.image == "" || images[r.number] != r.image {
+			return false
+		}
+	}
+	return true
+}
+
 func (p *projectOperation) install(undo bool, syncDir func(*os.File) error) string {
 	if !p.file.swap(undo) {
 		return "conflict"
@@ -347,7 +376,7 @@ func (x *change) deploy(e, recovery engine) string {
 		return "reverted"
 	}
 	count := len(p.originalReplicas)
-	if p.originalReplicas.running(count) && p.up(recovery, count) && p.members(recovery, old).running(count) && p.intact(false) {
+	if p.originalReplicas.running(count) && p.up(recovery, count) && p.members(recovery, old).restored(p.originalReplicas) && p.intact(false) {
 		return "reverted"
 	}
 	return "uncertain"

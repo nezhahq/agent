@@ -56,6 +56,9 @@ func (d *dockerSession) manage(tasks *requestTaskSession, o dockerOffer, dirty c
 				},
 			}
 			reply := controller.Handle(ctx, o.socket, in, func() bool { return cmd.Value == "" && cmd.Old == 0 && controlEnabled(o) })
+			if ctx.Err() != nil {
+				return
+			}
 			payload, err := proto.Marshal(&pb.DockerResponse{
 				Request: reply.Request, Code: reply.Code, Token: reply.Token, Before: reply.Before, After: reply.After, Reason: reply.Reason,
 				Compose: reply.Compose, WorkDir: reply.WorkDir, Service: reply.Service, Files: reply.Files, Replicas: int32(reply.Replicas),

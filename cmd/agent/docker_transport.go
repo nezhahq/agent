@@ -59,7 +59,9 @@ func (o dockerOffer) bind(s *connectionSession, stream pb.NezhaService_RequestTa
 	}
 	watch := local.acquire(o.socket, d)
 	if d.ops != nil {
-		s.startDaemon(func() { d.manage(tasks, o, watch.dirty) })
+		// Commands are stream-scoped, but an admitted mutation may need
+		// bounded recovery after that stream closes. Never delay reconnect.
+		go d.manage(tasks, o, watch.dirty)
 	}
 	s.startDaemon(func() {
 		if o.local == nil {
