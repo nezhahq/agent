@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
@@ -304,15 +305,27 @@ func (rows replicas) running(count int) bool {
 	return len(rows) == count
 }
 
+func (p *projectOperation) install(undo bool, syncDir func(*os.File) error) string {
+	if !p.file.swap(undo) {
+		return "conflict"
+	}
+	// Rename has already made the new path visible. Durability is not
+	// established until the locked parent directory has been synced.
+	if syncDir(p.file.lock) != nil || !p.intact(!undo) {
+		return "uncertain"
+	}
+	return ""
+}
+
 func (x *change) deploy(e, recovery engine) string {
 	p := &x.projectOperation
 	old := x.info.Config.Labels[compose+"config-hash"]
 	defer p.file.release()
-	if !maps.Equal(p.originalReplicas, p.members(e, old)) || !e.allowed() || !p.intact(false) || !p.file.swap(false) {
+	if !maps.Equal(p.originalReplicas, p.members(e, old)) || !e.allowed() || !p.intact(false) {
 		return "conflict"
 	}
-	if !p.intact(true) {
-		return "uncertain"
+	if failure := p.install(false, (*os.File).Sync); failure != "" {
+		return failure
 	}
 	ok := p.up(e, p.overrideScale)
 	rows := p.members(e, p.resolved)
@@ -327,7 +340,7 @@ func (x *change) deploy(e, recovery engine) string {
 	// Never reapply on an ambiguous engine result or a partially replaced
 	// service. If no instance changed, only restore the selected file.
 	unchanged := maps.Equal(p.originalReplicas, p.members(recovery, old))
-	if (!unchanged && len(rows) != p.replicas) || !recovery.allowed() || !p.file.swap(true) || !p.intact(false) {
+	if (!unchanged && len(rows) != p.replicas) || !recovery.allowed() || p.install(true, (*os.File).Sync) != "" {
 		return "uncertain"
 	}
 	if unchanged {

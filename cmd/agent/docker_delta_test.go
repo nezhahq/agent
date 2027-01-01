@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
@@ -83,12 +84,12 @@ func TestDockerTimers(t *testing.T) {
 		}
 		mode <- false
 		step(time.Second * 2)
-		if proto.Unmarshal(d.heartbeat(time.Now()), &beat) != nil || beat.Sequence != 4 || beat.Age != 2 || !beat.Polling {
+		if proto.Unmarshal(d.heartbeat(time.Now()), &beat) != nil || beat.Sequence != 5 || beat.Age != 2 || !beat.Polling {
 			t.Fatal(d.heartbeat(time.Now()))
 		}
 		mode <- true
 		step(time.Second * 2)
-		if len(sent) != 5 {
+		if len(sent) != 6 || reportFrame(t, sent[4]).Epoch != 0 || reportFrame(t, sent[5]).Epoch == 0 {
 			t.Fatal("stream reconnect needs full")
 		}
 	})
@@ -114,5 +115,85 @@ func TestDockerDeltas(t *testing.T) {
 	f := reportFrame(t, sample(a, b))
 	if len(f.Rows) != 1 || f.Rows[0].Id != a.ID || len(f.Removed) != 1 || f.Removed[0] != "a" {
 		t.Fatal("rebuild")
+	}
+}
+
+func TestDockerFailureResyncAndObservedLimit(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		d := &dockerSession{resumed: true, resync: make(chan struct{}, 1)}
+		reads := 0
+		output := make(chan *pb.TaskResult, 8)
+		go d.loop(ctx, nil, nil, func() []dockerdiscovery.Container {
+			reads++
+			if reads <= 2 {
+				d.failure = "engine"
+				return nil
+			}
+			d.failure = ""
+			if reads <= 4 {
+				return []dockerdiscovery.Container{{Image: strings.Repeat("x", 550920)}}
+			}
+			return []dockerdiscovery.Container{}
+		}, func(r *pb.TaskResult) error { output <- r; return nil })
+		check := func(reason string) {
+			t.Helper()
+			r := <-output
+			var v pb.DockerReport
+			if r.Successful || proto.Unmarshal(r.Payload, &v) != nil || v.Failure != reason {
+				t.Fatal("wrong failure", v.Failure)
+			}
+		}
+		check("engine")
+		d.resync <- struct{}{}
+		check("engine")
+		check("limit")
+		r := <-output
+		if r.Id != 4 || !reportFrame(t, r).Full {
+			t.Fatal("repeated limit or missing full")
+		}
+	})
+}
+func TestDisconnectDuringListInvalidatesFirstFrame(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		gen := uint64(0)
+		d := dockerSession{resumed: true, evidence: func() (uint64, bool) { return gen, gen == 0 }}
+		dirty := make(chan struct{}, 1)
+		out := make(chan *pb.TaskResult, 2)
+		listed := false
+		go d.loop(ctx, nil, dirty, func() []dockerdiscovery.Container {
+			if listed {
+				gen++
+			}
+			listed = true
+			return []dockerdiscovery.Container{}
+		}, func(r *pb.TaskResult) error { out <- r; return nil })
+		if reportFrame(t, <-out).Epoch == 0 {
+			t.Fatal("missing epoch")
+		}
+		dirty <- struct{}{}
+		v := reportFrame(t, <-out)
+		if !v.Full || v.Epoch != 0 {
+			t.Fatal("lost event history not invalidated")
+		}
+	})
+}
+
+func TestDockerDefaultDiscoveryVersusLoss(t *testing.T) {
+	var seen bool
+	w := dockerWatch{defaultSeen: &seen}
+	_, err := dockerdiscovery.List(t.Context(), "/tmp/ndm-absent-default-test/docker.sock")
+	if !dockerdiscovery.EngineDown(err, false) {
+		t.Skip("Unix sockets unavailable")
+	}
+	if w.failureReason(err, false, false) != "" || w.failureReason(err, false, true) != "engine" || w.failureReason(err, true, true) != "" {
+		t.Fatal("initial discovery or proxy")
+	}
+	w.failureReason(nil, false, false)
+	if w.failureReason(err, false, false) != "engine" {
+		t.Fatal("lost previously working default socket")
 	}
 }

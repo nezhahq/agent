@@ -47,6 +47,43 @@ func TestScanAndCrashOrdering(t *testing.T) {
 	}
 }
 
+func TestSignalCoverageAndIntent(t *testing.T) {
+	id := strings.Repeat("b", 64)
+	for _, sig := range []string{"1", "15"} {
+		var s Signals
+		s.subscribed()
+		now := time.Unix(100, 0)
+		event := func(action string, delay time.Duration) {
+			now = now.Add(delay)
+			s.observeAt([]byte(fmt.Sprintf(`{"Type":"container","Action":%q,"Actor":{"ID":%q,"Attributes":{"signal":%q,"exitCode":"137"}},"timeNano":%d}`, action, id, sig, now.UnixNano())), now)
+		}
+		event("kill", time.Second)
+		event("oom", time.Hour)
+		event("die", time.Second)
+		if !s.byID[id].crash {
+			t.Fatal("signal masked OOM")
+		}
+		event("start", time.Second)
+		if s.byID[id].restarts == "" {
+			t.Fatal("automatic restart")
+		}
+		for _, bad := range []string{id, "invalid"} {
+			before, _ := s.Evidence()
+			var e signalEvent
+			e.Action, e.Actor.ID, e.TimeNano = "die", bad, now.Add(-time.Minute).UnixNano()
+			s.record(e, now)
+			if after, active := s.Evidence(); after == before || !active {
+				t.Fatal("lost event coverage")
+			}
+		}
+		before, _ := s.Evidence()
+		s.disconnected()
+		if after, active := s.Evidence(); after == before || active {
+			t.Fatal("disconnect")
+		}
+	}
+}
+
 func TestAlertEvidence(t *testing.T) {
 	id := strings.Repeat("a", 64)
 	rows := []Container{{ID: id, State: "exited"}}

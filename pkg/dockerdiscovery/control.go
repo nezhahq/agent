@@ -8,10 +8,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
+	"maps"
 	"net/http"
 	"net/url"
 	"path/filepath"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -83,7 +83,10 @@ type hostSettings struct {
 	RestartPolicy                                           policy
 	Binds, CapAdd, VolumesFrom, Links, SecurityOpt          []string
 	Devices, DeviceRequests                                 []json.RawMessage
-	Mounts                                                  []struct{ Source, Target, Type string }
+	Mounts                                                  []struct {
+		Source, Target, Type string
+		ReadOnly             bool
+	}
 }
 type mount struct {
 	Type, Source, Destination, Name string
@@ -96,9 +99,10 @@ type inspection struct {
 		Health                        *struct{ Status string }
 	}
 	Config struct {
-		Env    []string
-		Image  string
-		Labels map[string]string
+		Env     []string
+		Image   string
+		Labels  map[string]string
+		Volumes map[string]struct{}
 	}
 	HostConfig      hostSettings
 	Mounts          []mount
@@ -245,9 +249,7 @@ func (c *Controller) Handle(ctx context.Context, socket string, in DockerRequest
 			rand.Read(b[:])
 			reply.Token = hex.EncodeToString(b[:])
 			c.plan = &proposal{token: reply.Token, until: time.Now().Add(30 * time.Second), digest: digest}
-			if in.Action == "compose" {
-				x.summary(&reply)
-			}
+			x.describeChange(&reply)
 			reply.Code, reply.Before, reply.After, reply.Compose = "preview", x.before, x.after, x.compose
 			return reply
 		}
@@ -265,11 +267,20 @@ func (c *Controller) Handle(ctx context.Context, socket string, in DockerRequest
 	defer cancel()
 	e.ctx = work
 	reply.Code = x.apply(e)
-	if in.Action == "compose" && reply.Code == "done" {
-		x.summary(&reply)
+	if reply.Code == "done" {
+		x.describeChange(&reply)
 	}
 	return reply
 }
+
+func (x *change) describeChange(reply *DockerReply) {
+	if x.Action == "compose" {
+		x.summary(reply)
+	} else if x.run != nil && x.Name != x.run.Name {
+		reply.Removed, reply.Added = []string{x.Name}, []string{x.run.Name}
+	}
+}
+
 func inWindow(expires int64, now time.Time) bool {
 	return expires > now.Unix() && expires <= now.Unix()+12
 }
@@ -545,7 +556,8 @@ func (x *change) apply(e engine) string {
 		case verified:
 			return "done"
 		case failed:
-			if !running && recovery.stop(id, x.Name) {
+			// stop verifies "exited". A first start cannot restore "created".
+			if !running && recovery.stop(id, x.Name) && x.info.State.Status == "exited" {
 				return "reverted"
 			}
 		}
@@ -606,7 +618,8 @@ func (x *change) replace(e, recovery engine) string {
 	}
 	config["HostConfig"], _ = json.Marshal(host)
 	matches := func(r inspection, name string, want map[string][]binding) bool {
-		return r.Name == "/"+name && r.Image == x.info.Image && reflect.DeepEqual(r.HostConfig.PortBindings, want) &&
+		return r.Name == "/"+name && r.Image == x.info.Image && maps.EqualFunc(r.HostConfig.PortBindings, want, slices.Equal[[]binding]) &&
+			sameEnv(r.Config.Env, x.info.Config.Env) &&
 			r.HostConfig.ReadonlyRootfs == x.info.HostConfig.ReadonlyRootfs && r.HostConfig.NetworkMode == x.info.HostConfig.NetworkMode &&
 			len(r.Mounts) == len(x.info.Mounts) && !slices.ContainsFunc(x.info.Mounts, func(m mount) bool { return !slices.Contains(r.Mounts, m) })
 	}

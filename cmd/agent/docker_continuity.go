@@ -16,18 +16,22 @@ import (
 // Owned by the connection loop. Only the event reader and verified start
 // cache can bridge a short transport outage. Never retain a sender, task
 // stream, operation queue, confirmation or dashboard snapshot here.
-type dockerContinuity struct{ watch *dockerWatch }
+type dockerContinuity struct {
+	watch       *dockerWatch
+	defaultSeen bool
+}
 type dockerWatch struct {
-	socket  string
-	source  os.FileInfo
-	proxy   bool
-	config  *model.AgentConfig
-	signals *dockerdiscovery.Signals
-	mode    chan bool
-	dirty   chan struct{}
-	done    chan struct{}
-	cancel  context.CancelFunc
-	expiry  *time.Timer
+	defaultSeen *bool
+	socket      string
+	source      os.FileInfo
+	proxy       bool
+	config      *model.AgentConfig
+	signals     *dockerdiscovery.Signals
+	mode        chan bool
+	dirty       chan struct{}
+	done        chan struct{}
+	cancel      context.CancelFunc
+	expiry      *time.Timer
 }
 
 func (c *dockerContinuity) close() {
@@ -82,7 +86,7 @@ func (c *dockerContinuity) acquire(socket string, d *dockerSession) *dockerWatch
 	}
 	c.close()
 	ctx, cancel := context.WithCancel(context.Background())
-	w := &dockerWatch{socket: socket, cancel: cancel, mode: make(chan bool, 2), dirty: make(chan struct{}, 1), done: make(chan struct{})}
+	w := &dockerWatch{defaultSeen: &c.defaultSeen, socket: socket, cancel: cancel, mode: make(chan bool, 2), dirty: make(chan struct{}, 1), done: make(chan struct{})}
 	w.signals = new(dockerdiscovery.Signals)
 	w.source, _ = os.Stat(socket)
 	_, w.proxy = os.LookupEnv("NDM_DOCKER_PROXY")

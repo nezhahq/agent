@@ -28,12 +28,16 @@ func TestControlHealthWindow(t *testing.T) {
 		starts, stops int
 	}{
 		{"late", "done", 1, 0}, {"starting", "uncertain", 1, 0}, {"unhealthy", "reverted", 1, 1}, {"disconnected", "uncertain", 1, 0}, {"slow-stop", "done", 0, 1},
+		{"first-start", "uncertain", 1, 1},
 	} {
 		t.Run(tc.mode, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				id := strings.Repeat("a", 64)
 				x := change{DockerOperation: DockerOperation{Action: "start", ID: id, Name: "web"}}
 				x.info.State.Status = "exited"
+				if tc.mode == "first-start" {
+					x.info.State.Status = "created"
+				}
 				if tc.mode == "slow-stop" {
 					x.Action = "stop"
 					x.info.State.Status = "running"
@@ -60,7 +64,7 @@ func TestControlHealthWindow(t *testing.T) {
 					if tc.mode == "late" && time.Since(start) >= 6*time.Second {
 						health = "healthy"
 					}
-					if tc.mode == "unhealthy" {
+					if tc.mode == "unhealthy" || tc.mode == "first-start" {
 						health = "unhealthy"
 					}
 					if stops > 0 && (tc.mode != "slow-stop" || starts == 0 && time.Since(start) >= 8*time.Second) {

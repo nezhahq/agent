@@ -7,7 +7,6 @@ import (
 	"maps"
 	"net"
 	"net/url"
-	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -25,11 +24,27 @@ type runSpec struct {
 	Ports   map[string][]binding `json:"ports"`
 	imageID string
 	restart policy
+	mounts  map[string]mount
 }
 
 func portNumber(s string) bool {
 	n, err := strconv.ParseUint(s, 10, 16)
 	return err == nil && n > 0 && strconv.Itoa(int(n)) == s
+}
+
+// Docker can reorder environment entries while merging the image defaults.
+// Compare whole assignments so values containing '=' stay intact.
+func sameEnv(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	return slices.Equal(a, b) || slices.Equal(slices.Sorted(slices.Values(a)), slices.Sorted(slices.Values(b)))
+}
+
+func (s runSpec) matchesOptions(r inspection) bool {
+	h := r.HostConfig
+	return s.Network == h.NetworkMode && sameEnv(s.Env, r.Config.Env) &&
+		slices.Equal(s.Binds, h.Binds) && maps.EqualFunc(s.Ports, h.PortBindings, slices.Equal[[]binding])
 }
 
 func (x *change) prepareRun(e engine) bool {
@@ -57,18 +72,15 @@ func (x *change) prepareRun(e engine) bool {
 			return false
 		}
 	}
-	if json.Unmarshal([]byte(x.YAML), &next) != nil || reflect.DeepEqual(next, before) || !namePattern.MatchString(next.Name) || len(next.Name) > 255 ||
+	if json.Unmarshal([]byte(x.YAML), &next) != nil || !namePattern.MatchString(next.Name) || len(next.Name) > 255 ||
 		len(next.Image) > 512 || !imagePattern.MatchString(next.Image) || strings.Contains(next.Image, "..") ||
 		!slices.Contains([]string{"no", "always", "unless-stopped", "on-failure"}, next.Restart) {
 		return false
 	}
-	if next.Restart != before.Restart {
-		rest := before
-		rest.Restart = next.Restart
-		if reflect.DeepEqual(next, rest) {
-			x.Value, x.before, x.after = next.Restart, before.Restart, next.Restart
-			return !h.AutoRemove
-		}
+	// Docker and the editor can encode an empty list as either null or [].
+	if next.Name == before.Name && next.Image == before.Image && next.matchesOptions(r) {
+		x.Value, x.before, x.after = next.Restart, before.Restart, next.Restart
+		return !h.AutoRemove && next.Restart != before.Restart
 	}
 	if !r.replayable() || !slices.Contains([]string{"default", "bridge", "none", "host"}, next.Network) ||
 		(next.Network == "host" || next.Network == "none") && len(next.Ports) > 0 {
@@ -85,27 +97,25 @@ func (x *change) prepareRun(e engine) bool {
 			}
 		}
 	}
-	for _, v := range next.Binds {
-		parts := strings.Split(v, ":")
-		if len(parts) < 2 || len(parts) > 3 || (!strings.HasPrefix(parts[0], "/") && !namePattern.MatchString(parts[0])) || !strings.HasPrefix(parts[1], "/") {
-			return false
-		}
-	}
-	for _, v := range next.Env {
-		if strings.IndexByte(v, '=') <= 0 || strings.ContainsRune(v, 0) {
-			return false
-		}
-	}
 	next.restart = h.RestartPolicy
 	if next.Restart != before.Restart {
 		next.restart = policy{Name: next.Restart}
 	}
-	var image struct{ ID string }
+	var image struct {
+		ID     string
+		Config struct {
+			Env     []string
+			Volumes map[string]struct{}
+		}
+	}
 	if !e.call("GET", "/images/"+url.PathEscape(next.Image)+"/json", nil, &image) || !strings.HasPrefix(image.ID, "sha256:") || !validID(image.ID[7:]) {
 		return false
 	}
 	if next.Image == before.Image && image.ID != r.Image {
 		x.conflict = true
+		return false
+	}
+	if !next.bindDefaults(r, image.Config.Env, image.Config.Volumes) {
 		return false
 	}
 	next.imageID = image.ID
@@ -133,8 +143,81 @@ func (s runSpec) configure(config, host map[string]json.RawMessage) {
 	config["ExposedPorts"], _ = json.Marshal(exposed)
 }
 
+// Docker fills missing environment variables and creates anonymous volumes
+// for unbound declarations. Refuse these implicit changes before stopping.
+func (s *runSpec) bindDefaults(original inspection, defaults []string, volumes map[string]struct{}) bool {
+	keys := make(map[string]bool, len(s.Env))
+	for _, value := range s.Env {
+		key, _, ok := strings.Cut(value, "=")
+		if !ok || key == "" || keys[key] || strings.ContainsRune(value, 0) {
+			return false
+		}
+		keys[key] = true
+	}
+	for _, value := range defaults {
+		key, _, _ := strings.Cut(value, "=")
+		if !keys[key] {
+			return false
+		}
+	}
+	s.mounts = make(map[string]mount)
+	add := func(kind, source, dest string, rw bool) bool {
+		if !strings.HasPrefix(dest, "/") || s.mounts[dest].Type != "" {
+			return false
+		}
+		m := mount{Type: kind, Destination: dest, RW: rw}
+		switch {
+		case kind == "bind" && strings.HasPrefix(source, "/"):
+			m.Source = source
+		case kind == "volume" && namePattern.MatchString(source):
+			m.Name = source
+		default:
+			return false
+		}
+		s.mounts[dest] = m
+		return true
+	}
+	for _, spec := range original.HostConfig.Mounts {
+		if !add(spec.Type, spec.Source, spec.Target, !spec.ReadOnly) {
+			return false
+		}
+	}
+	for _, v := range s.Binds {
+		source, target, _ := strings.Cut(v, ":")
+		dest, mode, _ := strings.Cut(target, ":")
+		kind := "volume"
+		if strings.HasPrefix(source, "/") {
+			kind = "bind"
+		}
+		if mode != "" && mode != "rw" && mode != "ro" || !add(kind, source, dest, mode != "ro") {
+			return false
+		}
+	}
+	for _, declarations := range []map[string]struct{}{volumes, original.Config.Volumes} {
+		for dest := range declarations {
+			if s.mounts[dest].Type == "" {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 func (s runSpec) matches(r inspection) bool {
-	h := r.HostConfig
-	return r.Name == "/"+s.Name && r.Image == s.imageID && h.NetworkMode == s.Network &&
-		h.RestartPolicy == s.restart && slices.Equal(h.Binds, s.Binds) && maps.EqualFunc(h.PortBindings, s.Ports, slices.Equal[[]binding])
+	if r.Name != "/"+s.Name || r.Image != s.imageID || r.HostConfig.RestartPolicy != s.restart ||
+		!s.matchesOptions(r) || len(r.Mounts) != len(s.mounts) {
+		return false
+	}
+	seen := make(map[string]bool, len(r.Mounts))
+	for _, m := range r.Mounts {
+		if m.Type == "volume" {
+			m.Source = "" // Engine-private backing path. The volume name is its identity.
+		}
+		expected, ok := s.mounts[m.Destination]
+		if !ok || seen[m.Destination] || m != expected {
+			return false
+		}
+		seen[m.Destination] = true
+	}
+	return true
 }

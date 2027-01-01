@@ -36,6 +36,25 @@ func projectFixture(t *testing.T) *projectFile {
 	return f
 }
 
+func TestProjectDirectorySyncAfterRename(t *testing.T) {
+	for _, undo := range []bool{false, true} {
+		f := projectFixture(t)
+		p := projectOperation{file: f, files: []*projectFile{f}}
+		if undo && p.install(false, (*os.File).Sync) != "" {
+			t.Fatal("forward rename")
+		}
+		failed := p.install(undo, func(dir *os.File) error {
+			if dir != f.lock || !p.intact(!undo) {
+				t.Fatal("sync must follow rename on the locked parent")
+			}
+			return os.ErrPermission
+		})
+		if failed != "uncertain" || !p.intact(!undo) {
+			t.Fatalf("undo %t, visible but not durable: %s", undo, failed)
+		}
+	}
+}
+
 func TestControlProjectGuards(t *testing.T) {
 	for _, kind := range []string{"bytes", "permissions", "oversize", "replace", "hardlink", "symlink", "revoke"} {
 		t.Run(kind, func(t *testing.T) {

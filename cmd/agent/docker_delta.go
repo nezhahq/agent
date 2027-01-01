@@ -14,6 +14,7 @@ import (
 type dockerSession struct {
 	resumed    bool
 	failure    string
+	evidence   func() (uint64, bool)
 	refill     func(*dockerSender) (dockerFrame, bool)
 	startRetry time.Duration
 	ops        chan *pb.DockerCommand
@@ -47,7 +48,7 @@ type dockerSender struct {
 	epoch, seq uint64
 	last       []dockerdiscovery.Container
 	fullAt     time.Time
-	failed     bool
+	failure    string
 }
 
 func (s *dockerSender) change(frame *dockerFrame, prev, r dockerdiscovery.Container) {
@@ -78,7 +79,7 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 				budget -= len(r.Ports)
 			}
 		}
-		if s.last == nil || s.failed || force || now.Sub(s.fullAt) >= time.Hour {
+		if s.last == nil || s.failure != "" || force || now.Sub(s.fullAt) >= time.Hour {
 			frame.Full = &rows
 		} else {
 			byID := make(map[string]int, len(s.last))
@@ -101,9 +102,9 @@ func (s *dockerSender) sample(rows []dockerdiscovery.Container, now time.Time, f
 			}
 		}
 	}
-	return s.encode(frame, rows, now)
+	return s.encode(frame, rows, now, force)
 }
-func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Container, now time.Time) *pb.TaskResult {
+func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Container, now time.Time, force bool) *pb.TaskResult {
 	var data []byte
 	if rows != nil {
 		report := &pb.DockerReport{Sampled: now.Unix(), Edits: frame.Edit, Removed: frame.Remove}
@@ -116,20 +117,11 @@ func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Containe
 			data, _ = proto.Marshal(&pb.DockerReport{Full: true, Rows: dockerdiscovery.ReportRows(rows), Epoch: s.epoch, Sampled: now.Unix()})
 		}
 	}
-	if len(data) == 0 || len(data) > 512<<10 {
-		if s.failed {
-			return nil
-		}
-		s.failed = true
-		s.seq++
-		if s.epoch != 0 {
-			s.epoch = s.seq + 1
-		}
-		result := &pb.TaskResult{Type: dockerReportV2, Id: s.seq}
-		if rows != nil {
-			result.Payload, _ = proto.Marshal(&pb.DockerReport{Failure: "limit"})
-		}
-		return result
+	if len(data) == 0 {
+		return s.fail("unavailable", force)
+	}
+	if len(data) > 512<<10 {
+		return s.fail("limit", force)
 	}
 	if frame.Full != nil {
 		s.fullAt = now
@@ -137,14 +129,51 @@ func (s *dockerSender) encode(frame dockerFrame, rows []dockerdiscovery.Containe
 	s.seq++
 
 	s.last = rows
-	s.failed = false
+	s.failure = ""
 	return &pb.TaskResult{Type: dockerReportV2, Id: s.seq, Successful: true, Payload: data}
+}
+
+// Suppress only the failure actually sent, including encoding overflows.
+func (s *dockerSender) fail(reason string, force bool) *pb.TaskResult {
+	if reason == "" {
+		reason = "unavailable"
+	}
+	if s.failure == reason && !force {
+		return nil
+	}
+	s.failure = reason
+	s.seq++
+	if s.epoch != 0 {
+		s.epoch = s.seq + 1
+	}
+	result := &pb.TaskResult{Type: dockerReportV2, Id: s.seq}
+	if reason != "unavailable" {
+		result.Payload, _ = proto.Marshal(&pb.DockerReport{Failure: reason})
+	}
+	return result
+}
+
+// An absent default socket is common on non-Docker hosts. Remember a
+// successful connection for this Agent process, across Dashboard reconnects.
+func (w *dockerWatch) failureReason(err error, proxy, explicit bool) string {
+	if !proxy && !explicit && w.defaultSeen != nil && (err == nil || err == dockerdiscovery.ErrLimit) {
+		*w.defaultSeen = true
+	}
+	if err == dockerdiscovery.ErrLimit {
+		return "limit"
+	}
+	if dockerdiscovery.EngineDown(err, proxy) && (proxy || explicit || w.defaultSeen != nil && *w.defaultSeen) {
+		return "engine"
+	}
+	return ""
 }
 
 func (d *dockerSession) run(tasks *requestTaskSession, w *dockerWatch) {
 	ctx := tasks.Context()
 	signals, socket := w.signals, w.socket
 	_, proxy := os.LookupEnv("NDM_DOCKER_PROXY")
+	_, explicit := directSocket()
+	d.evidence = signals.Evidence
 	d.refill = func(s *dockerSender) (dockerFrame, bool) {
 		d.startRetry = signals.Backfill(ctx, socket, proxy, s.last)
 		var f dockerFrame
@@ -158,12 +187,7 @@ func (d *dockerSession) run(tasks *requestTaskSession, w *dockerWatch) {
 	d.loop(ctx, w.mode, w.dirty, func() []dockerdiscovery.Container {
 		cutoff := signals.Sequence()
 		rows, err := dockerdiscovery.List(ctx, socket)
-		d.failure = ""
-		if dockerdiscovery.EngineDown(err, proxy) {
-			d.failure = "engine"
-		} else if err == dockerdiscovery.ErrLimit {
-			d.failure = "limit"
-		}
+		d.failure = w.failureReason(err, proxy, explicit)
 		if err != nil && ctx.Err() == nil {
 			signals.Invalidate()
 		}
@@ -184,7 +208,7 @@ func (d *dockerSession) run(tasks *requestTaskSession, w *dockerWatch) {
 func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan struct{}, read func() []dockerdiscovery.Container, send func(*pb.TaskResult) error) {
 	var state dockerSender
 	var force bool
-	var failure string
+	var generation uint64
 	active := d.resumed
 	if !active {
 		select {
@@ -220,19 +244,17 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 			state.epoch = 0
 			if up {
 				state.epoch = state.seq + 1
-				force = true
 			}
-			if !state.failed {
+			if state.failure == "" {
+				force = true
 				schedule(0)
 			}
 		case <-d.resync:
 			force = true
-			if !state.failed {
-				schedule(0)
-			}
+			schedule(0)
 		case <-dirty:
 			nextList = time.Time{}
-			if !state.failed {
+			if state.failure == "" {
 				schedule(750 * time.Millisecond)
 			}
 		case <-timer.C:
@@ -241,27 +263,53 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 			now := time.Now()
 			// A budget retry is not a new inventory check. Reuse the sender's
 			// only baseline, never move the reconciliation or freshness deadline.
-			refill := active && d.refill != nil && !state.failed && !force && now.Before(nextList) && now.Sub(state.fullAt) < time.Hour && len(mode)+len(dirty) == 0
+			refill := active && d.refill != nil && state.failure == "" && !force && now.Before(nextList) && now.Sub(state.fullAt) < time.Hour && len(mode)+len(dirty) == 0
 			if refill {
 				frame, ok := d.refill(&state)
 				refill = ok && len(mode)+len(dirty) == 0
+				if d.evidence != nil {
+					gen, up := d.evidence()
+					refill = refill && gen == generation && up
+				}
 				if !refill {
 					// A concurrent invalidation can revoke an in-place edit.
 					force = len(frame.Edit)+len(frame.Upsert) > 0
 				} else if len(frame.Edit)+len(frame.Upsert) > 0 {
-					result = state.encode(frame, state.last, time.Now())
-					if state.failed {
-						force = true
-					}
+					result = state.encode(frame, state.last, time.Now(), false)
+
 				}
 			}
 			if !refill {
+				var before uint64
+				if d.evidence != nil {
+					before, _ = d.evidence()
+				}
 				rows := read()
 				checked = time.Now()
-				if failure != d.failure && rows == nil {
-					state.failed = false
+				if rows == nil {
+					result = state.fail(d.failure, force)
+				} else {
+					if d.evidence != nil {
+						gen, up := d.evidence()
+						if gen != before {
+							// Never carry rows read across an evidence reset into a fresh window.
+							for i := range rows {
+								rows[i].Crash = false
+								rows[i].Restarts = ""
+								rows[i].Started = 0
+							}
+						}
+						if generation != gen || active != up {
+							generation, active = gen, up
+							state.epoch = 0
+							if up {
+								state.epoch = state.seq + 1
+							}
+							force = true
+						}
+					}
+					result = state.sample(rows, checked, force)
 				}
-				result = state.sample(rows, checked, force)
 				nextList = checked.Add(5 * time.Minute)
 				if !active {
 					nextList = checked.Add(30 * time.Second)
@@ -271,21 +319,17 @@ func (d *dockerSession) loop(ctx context.Context, mode <-chan bool, dirty <-chan
 			if ctx.Err() != nil {
 				return
 			}
-			failure = d.failure
-			if result != nil && !result.Successful && failure != "" {
-				result.Payload, _ = proto.Marshal(&pb.DockerReport{Failure: failure})
-			}
+			force = false
 			if result != nil && send(result) != nil {
 				return
 			}
 			d.pulse.Store(&dockerPulse{state.seq, checked, !active})
-			if state.failed {
+			if state.failure != "" {
 				schedule(retry)
 				retry = min(2*retry, time.Minute)
 				continue
 			}
 			retry = 2 * time.Second
-			force = false
 			interval := time.Until(nextList)
 			if d.startRetry > 0 {
 				interval = min(interval, d.startRetry)

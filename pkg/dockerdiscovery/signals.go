@@ -13,7 +13,8 @@ type signalEvent struct {
 	Actor        struct {
 		ID         string `json:"ID,omitempty"`
 		Attributes *struct {
-			Exit string `json:"exitCode,omitempty"`
+			Exit   string `json:"exitCode,omitempty"`
+			Signal string `json:"signal,omitempty"`
 		} `json:"Attributes,omitempty"`
 	}
 	TimeNano int64 `json:"timeNano,omitempty"`
@@ -26,14 +27,15 @@ type signalState struct {
 	seq                      uint64
 }
 type Signals struct {
-	mu        sync.Mutex
-	seq       uint64
-	overflow  bool
-	byID      map[string]signalState
-	connected bool
-	parked    func()
-	starts    map[string]*startEntry
-	blocked   time.Time
+	mu         sync.Mutex
+	seq        uint64
+	generation uint64
+	overflow   bool
+	byID       map[string]signalState
+	connected  bool
+	parked     func()
+	starts     map[string]*startEntry
+	blocked    time.Time
 }
 
 func (s *Signals) observe(line []byte) {
@@ -63,8 +65,7 @@ func (s *Signals) record(e signalEvent, now time.Time) {
 	}
 	// Never carry evidence through an ambiguous lifecycle event.
 	if !validID(id) {
-		s.byID = nil
-		s.starts = nil
+		s.invalidate()
 		return
 	}
 	if e.Action != "oom" {
@@ -74,7 +75,7 @@ func (s *Signals) record(e signalEvent, now time.Time) {
 		return
 	}
 	if age := now.Sub(time.Unix(0, e.TimeNano)); e.TimeNano <= 0 || age < -time.Second || age > 30*time.Second {
-		delete(s.byID, id)
+		s.invalidate()
 		return
 	}
 	if s.byID == nil {
@@ -105,7 +106,9 @@ func (s *Signals) record(e signalEvent, now time.Time) {
 		}
 	case "oom":
 		v.oom = true
+		v.manual = false
 	case "die":
+		v.manual = v.manual && !v.oom && e.TimeNano-v.last <= int64(30*time.Second)
 		v.started = 0
 		v.died = true
 		code := 0
@@ -114,10 +117,23 @@ func (s *Signals) record(e signalEvent, now time.Time) {
 		}
 		// Do not infer intent from a signal exit, especially SIGTERM or SIGKILL.
 		v.crash = !v.manual && (v.oom || code > 0 && code < 128)
-	case "stop", "kill":
+	case "kill":
+		// A signal such as SIGHUP may only reload configuration. Only a
+		// nearby die can confirm termination, and OOM takes precedence.
+		if a := e.Actor.Attributes; a != nil {
+			switch a.Signal {
+			case "", "9", "15", "KILL", "TERM", "SIGKILL", "SIGTERM":
+			default:
+				return
+			}
+		}
+		v.manual = !v.oom
+	case "stop":
 		v.started = 0
-		v.manual = true
-		v.crash = false
+		if !v.oom {
+			v.manual = true
+			v.crash = false
+		}
 	case "create":
 		v = signalState{}
 	case "destroy":
@@ -161,7 +177,19 @@ func (s *Signals) subscribed() {
 func (s *Signals) Invalidate() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.invalidate()
+}
+func (s *Signals) invalidate() {
 	s.byID, s.starts, s.overflow = nil, nil, false
+	s.generation++
+}
+
+// Evidence changes whenever a report can no longer extend the previous
+// observation window, including a disconnect while List is in flight.
+func (s *Signals) Evidence() (uint64, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.generation, s.connected
 }
 func (s *Signals) disconnected() {
 	s.mu.Lock()
@@ -170,7 +198,10 @@ func (s *Signals) disconnected() {
 		s.parked()
 		s.parked = nil
 	}
-	s.byID, s.starts, s.connected = nil, nil, false
+	if s.connected || len(s.byID) > 0 || len(s.starts) > 0 {
+		s.invalidate()
+	}
+	s.connected = false
 }
 func (s *Signals) Sequence() uint64 {
 	s.mu.Lock()
@@ -184,7 +215,7 @@ func (s *Signals) ApplySince(rows []Container, cutoff uint64) bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.overflow {
-		s.byID, s.starts, s.overflow = nil, nil, false
+		s.invalidate()
 		return false
 	}
 	if len(s.byID) == 0 && len(s.starts) == 0 {
