@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -18,7 +19,13 @@ func startSocket(t *testing.T, h http.Handler) string {
 
 func serveSocket(t *testing.T, h http.Handler) *http.Server {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "sock")
+	// t.TempDir includes the full subtest name, which can exceed macOS's socket path limit.
+	dir, err := os.MkdirTemp("", "nz-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { os.Remove(dir) })
+	path := filepath.Join(dir, "sock")
 	l, err := net.Listen("unix", path)
 	if err != nil {
 		t.Fatal(err)
