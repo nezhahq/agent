@@ -40,6 +40,8 @@ type AgentConfig struct {
 	DisableAutoUpdate           bool            `koanf:"disable_auto_update" json:"disable_auto_update"`         // 关闭自动更新
 	DisableForceUpdate          bool            `koanf:"disable_force_update" json:"disable_force_update"`       // 关闭强制更新
 	DisableCommandExecute       bool            `koanf:"disable_command_execute" json:"disable_command_execute"` // 关闭命令执行
+	DisableDocker               bool            `koanf:"disable_docker" json:"disable_docker"`                   // 关闭 Docker 采集和控制
+	DisableDockerControl        bool            `koanf:"disable_docker_control" json:"disable_docker_control"`   // 保留 Docker 采集，关闭控制及配置读取
 	ReportDelay                 uint32          `koanf:"report_delay" json:"report_delay"`                       // 报告间隔
 	TLS                         bool            `koanf:"tls" json:"tls"`                                         // 是否使用TLS加密传输至服务端
 	InsecureTLS                 bool            `koanf:"insecure_tls" json:"insecure_tls"`                       // 是否禁用证书检查

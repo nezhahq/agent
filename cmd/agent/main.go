@@ -274,6 +274,8 @@ func run() {
 	var err error
 	var dashboardBootTimeReceipt *pb.Uint64Receipt
 	var conn *grpc.ClientConn
+	var localDocker dockerContinuity
+	defer localDocker.close()
 
 	retry := func() {
 		initialized = false
@@ -314,7 +316,7 @@ func run() {
 			activeSession.CompareAndSwap(session, nil)
 			graceContext, cancelGrace := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancelGrace()
-			reconnectAfterSessionExit(session, sessionShutdown{graceContext: graceContext, cause: cause}, retry)
+			reconnectAfterSessionExit(session, sessionShutdown{graceContext: graceContext, cause: cause}, func() { localDocker.disconnect(cause); retry() })
 		}
 
 		config := loadRuntimeConfig()
@@ -322,7 +324,8 @@ func run() {
 		// 要好几秒，算进 RPC 的 10 秒期限里会让第一次上报必然超时并重连。
 		hostInfo := monitor.GetHost(config).PB()
 		timeOutCtx, cancel := context.WithTimeout(session.streamContext, 10*time.Second)
-		dashboardBootTimeReceipt, err = client.ReportSystemInfo2(timeOutCtx, hostInfo)
+		extension := dockerOffer{protected: protectedControl(connectionConfig), socket: discoverySocket(), local: &localDocker}
+		dashboardBootTimeReceipt, err = extension.report(client, timeOutCtx, hostInfo)
 		if err != nil {
 			printf("上报系统信息失败: %v", err)
 			cancel()
@@ -339,14 +342,14 @@ func run() {
 
 		// 执行 Task
 		stopOpen := time.AfterFunc(15*time.Second, func() { session.cancelRequestTask(context.DeadlineExceeded) })
-		tasks, err := client.RequestTask(session.requestTaskContext)
+		tasks, err := client.RequestTask(extension.context(session.requestTaskContext))
 		stopOpen.Stop()
 		if err != nil {
 			printf("请求任务失败: %v", err)
 			reconnectSession(err)
 			continue
 		}
-		requestSession := session.bindRequestTask(tasks)
+		requestSession := extension.bind(session, tasks)
 		session.startDaemon(func() { receiveTasksDaemon(requestSession, session) })
 
 		reportSession, err := openReportState(session, client)
